@@ -20,7 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CallMerge
+import androidx.compose.material.icons.automirrored.filled.CallMerge
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Share
@@ -616,7 +616,7 @@ private fun SubtitleRow(
                 }
                 if (canMerge) {
                     IconButton(onClick = onMerge, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.CallMerge, contentDescription = "Gabung kata berikutnya", modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Filled.CallMerge, contentDescription = "Gabung kata berikutnya", modifier = Modifier.size(18.dp))
                     }
                 }
                 IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {

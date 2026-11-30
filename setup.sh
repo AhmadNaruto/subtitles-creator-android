@@ -10,7 +10,10 @@ WHISPER_VERSION="v1.9.5"
 
 echo "==> Cloning whisper.cpp ($WHISPER_VERSION) into $CPP_DIR/whisper.cpp"
 if [ ! -d "$CPP_DIR/whisper.cpp" ]; then
-    git clone --depth 1 --branch "$WHISPER_VERSION" https://github.com/ggml-org/whisper.cpp "$CPP_DIR/whisper.cpp"
+    git init -q "$CPP_DIR/whisper.cpp"
+    git -C "$CPP_DIR/whisper.cpp" remote add origin https://github.com/ggml-org/whisper.cpp
+    git -C "$CPP_DIR/whisper.cpp" fetch --depth 1 origin "refs/tags/$WHISPER_VERSION:refs/tags/$WHISPER_VERSION"
+    git -C "$CPP_DIR/whisper.cpp" -c advice.detachedHead=false checkout "refs/tags/$WHISPER_VERSION"
 else
     echo "    (already present — skipping)"
 fi

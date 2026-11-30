@@ -23,6 +23,8 @@ android {
             abiFilters += listOf("arm64-v8a")
         }
 
+        resourceConfigurations += listOf("en", "in", "id")
+
         externalNativeBuild {
             cmake {
                 cFlags += listOf("-O3", "-ffunction-sections", "-fdata-sections")
@@ -106,7 +108,6 @@ android {
 
     androidResources {
         noCompress += listOf("bin", "gguf", "ggml", "onnx")
-        localeFilters += listOf("en", "in", "id")
     }
 }
 

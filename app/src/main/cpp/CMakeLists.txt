@@ -53,3 +53,9 @@ target_compile_options(whisper_jni PRIVATE
     -ffunction-sections
     -fdata-sections
 )
+
+target_link_options(whisper_jni PRIVATE
+    -Wl,--gc-sections
+    -Wl,--exclude-libs,ALL
+    -Wl,-O1
+)

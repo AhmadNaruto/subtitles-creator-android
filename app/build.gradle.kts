@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -23,6 +25,7 @@ android {
 
         externalNativeBuild {
             cmake {
+                cFlags += listOf("-O3", "-ffunction-sections", "-fdata-sections")
                 cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections")
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
@@ -42,18 +45,36 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = providers.environmentVariable("RELEASE_KEYSTORE_PATH").orNull
+            val ksAlias = providers.environmentVariable("RELEASE_KEY_ALIAS").orNull
+            val storePass = providers.environmentVariable("RELEASE_STORE_PASSWORD").orNull
+            val keyPass = providers.environmentVariable("RELEASE_KEY_PASSWORD").orNull ?: storePass
+            if (!ksPath.isNullOrBlank() && !ksAlias.isNullOrBlank() && !storePass.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = storePass
+                keyAlias = ksAlias
+                keyPassword = keyPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            vcsInfo.include = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release with the debug keystore so we can installRelease on-device
-            // without managing a production keystore. Swap this for a real signingConfig
-            // before publishing to the Play Store.
-            signingConfig = signingConfigs.getByName("debug")
+            val releaseSigning = signingConfigs.getByName("release")
+            signingConfig = if (releaseSigning.storeFile != null) {
+                releaseSigning
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false
@@ -65,13 +86,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
-        buildConfig = true
+        buildConfig = false
     }
 
     packaging {
@@ -79,13 +96,23 @@ android {
             "/META-INF/{AL2.0,LGPL2.1}",
             "/META-INF/DEPENDENCIES",
             "/META-INF/LICENSE*",
-            "/META-INF/NOTICE*"
+            "/META-INF/NOTICE*",
+            "/META-INF/*.version",
+            "/META-INF/CHANGES",
+            "/META-INF/README.md"
         )
         jniLibs.useLegacyPackaging = false
     }
 
     androidResources {
         noCompress += listOf("bin", "gguf", "ggml", "onnx")
+        localeFilters += listOf("en", "in", "id")
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

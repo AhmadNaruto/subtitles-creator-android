@@ -264,7 +264,7 @@ class PipelineService : Service() {
                 Log.i(TAG, "Starting export. Input video orientation: $orientDesc, rot=${orientation.rotationDegrees}")
 
                 val out = if (isMkv) {
-                    FileUtils.outputMkvFile(applicationContext)
+                    FileUtils.outputMkvFile(applicationContext, sourceFileName = video.name)
                 } else {
                     FileUtils.outputVideoFile(applicationContext)
                 }
@@ -294,7 +294,7 @@ class PipelineService : Service() {
                     }
                 }
 
-                val uri = FileUtils.saveToGallery(applicationContext, out, out.name)
+                val uri = FileUtils.saveToGallery(applicationContext, out, out.name, replaceExisting = isMkv)
                 // Retain out file so the preview player and direct sharing can access it reliably.
                 // Older temp files are safely pruned by cleanupTempFiles (keeps latest 2).
                 FileUtils.cleanupTempFiles(applicationContext, maxKeep = 2)
@@ -337,6 +337,7 @@ class PipelineService : Service() {
                 val maxWords = curPrefs.maxWordsPerSubtitle
 
                 val totalCount = PipelineStore.current().batchItems.size
+                val usedBatchOutputNames = HashSet<String>()
                 for (index in 0 until totalCount) {
                     val currentItem = PipelineStore.current().batchItems.getOrNull(index) ?: break
                     if (currentItem.status == BatchStatus.COMPLETED) continue
@@ -445,15 +446,24 @@ class PipelineService : Service() {
                         }
                         updateNotification("Batch (${index + 1}/$totalCount): Muxing MKV...", 85)
 
-                        val outputDir = File(applicationContext.filesDir, "output").apply { mkdirs() }
-                        val baseName = currentItem.displayName.substringBeforeLast(".")
-                        outMkv = File(outputDir, "${baseName}_subtitled_${System.currentTimeMillis()}.mkv")
+                        val outMkvFile = FileUtils.outputMkvFile(
+                            context = applicationContext,
+                            sourceFileName = currentItem.displayName,
+                            avoidNames = usedBatchOutputNames
+                        )
+                        outMkv = outMkvFile
+                        val isFirstWithThisName = usedBatchOutputNames.add(outMkvFile.name)
 
                         val subLang = if (!targetLang.isNullOrBlank() && targetLang != "none") targetLang else result.language
-                        ffmpeg.embedSrtToMkv(videoIn = video, subtitles = finalSubs, mkvOut = outMkv, subtitleLang = subLang)
+                        ffmpeg.embedSrtToMkv(videoIn = video, subtitles = finalSubs, mkvOut = outMkvFile, subtitleLang = subLang)
 
                         // 5. Simpan ke Galeri
-                        FileUtils.saveToGallery(applicationContext, outMkv, outMkv.name)
+                        FileUtils.saveToGallery(
+                            context = applicationContext,
+                            source = outMkvFile,
+                            displayName = outMkvFile.name,
+                            replaceExisting = isFirstWithThisName
+                        )
 
                         PipelineStore.update {
                             it.copy(

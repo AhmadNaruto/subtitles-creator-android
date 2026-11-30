@@ -209,7 +209,7 @@ fun ExportScreen(
             Spacer(Modifier.height(6.dp))
 
             Text(
-                if (state.savedUri != null) "Tersimpan di Movies/SubtitlesCreator"
+                if (state.savedUri != null) "Tersimpan di Movies/SubtitlesCreator/${state.exportedFile.name}"
                 else "Tersimpan: ${state.exportedFile.name}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

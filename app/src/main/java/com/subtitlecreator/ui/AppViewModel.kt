@@ -115,8 +115,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onVideoPicked(uri: Uri) {
         viewModelScope.launch {
+            val app = getApplication<Application>()
             val (file, dims) = withContext(Dispatchers.IO) {
-                val copied = FileUtils.copyUriToAppStorage(getApplication(), uri, "pick_${System.currentTimeMillis()}.mp4")
+                val safeName = FileUtils.sanitizeFileName(FileUtils.getFileName(app, uri))
+                val copied = FileUtils.copyUriToAppStorage(app, uri, safeName, cleanOld = true)
                 val d = FileUtils.videoDimensions(copied)
                 copied to d
             }

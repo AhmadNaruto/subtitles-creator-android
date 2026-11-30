@@ -1,5 +1,6 @@
 package com.subtitlecreator.util
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -114,27 +115,86 @@ object FileUtils {
         return VideoDimensions(info.displayWidth, info.displayHeight)
     }
 
+    /** Sanitize a display filename for safe filesystem & MediaStore storage while keeping Unicode letters cleanly. */
+    fun sanitizeFileName(rawName: String, fallback: String = "video_${System.currentTimeMillis()}.mp4"): String {
+        val leaf = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = leaf
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .replace("..", "_")
+            .trim()
+        return cleaned.ifBlank { fallback }
+    }
+
+    /** Extract a safe base filename without extension. */
+    fun baseNameWithoutExt(fileName: String?, fallback: String = "subtitled_${System.currentTimeMillis()}"): String {
+        val raw = fileName?.trim().orEmpty()
+        if (raw.isEmpty()) return fallback
+        val safe = sanitizeFileName(raw, fallback)
+        return safe.substringBeforeLast('.', safe).trim().ifBlank { fallback }
+    }
+
     fun outputVideoFile(context: Context): File {
         val dir = File(context.filesDir, "output").apply { mkdirs() }
         return File(dir, "subtitled_${System.currentTimeMillis()}.mp4")
     }
 
-    fun outputMkvFile(context: Context): File {
+    /** Build an output MKV file matching [sourceFileName]'s base name, optionally avoiding intra-batch collisions. */
+    fun outputMkvFile(
+        context: Context,
+        sourceFileName: String? = null,
+        avoidNames: Set<String> = emptySet()
+    ): File {
         val dir = File(context.filesDir, "output").apply { mkdirs() }
-        return File(dir, "subtitled_${System.currentTimeMillis()}.mkv")
+        val base = baseNameWithoutExt(sourceFileName)
+        var candidate = "$base.mkv"
+        var suffix = 1
+        while (candidate in avoidNames) {
+            candidate = "$base ($suffix).mkv"
+            suffix++
+        }
+        return File(dir, candidate)
     }
 
     /** Save a rendered video to the user's public Movies/SubtitlesCreator/ folder (MediaStore on 29+). */
-    fun saveToGallery(context: Context, source: File, displayName: String): Uri? {
+    fun saveToGallery(
+        context: Context,
+        source: File,
+        displayName: String,
+        replaceExisting: Boolean = false
+    ): Uri? {
         val resolver = context.contentResolver
         val isMkv = displayName.endsWith(".mkv", ignoreCase = true) || source.name.endsWith(".mkv", ignoreCase = true)
         val mimeType = if (isMkv) "video/x-matroska" else "video/mp4"
+        val targetRelPath = Environment.DIRECTORY_MOVIES + "/SubtitlesCreator"
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (replaceExisting) {
+                runCatching {
+                    val selection = "${MediaStore.Video.Media.DISPLAY_NAME} = ? AND (${MediaStore.Video.Media.RELATIVE_PATH} = ? OR ${MediaStore.Video.Media.RELATIVE_PATH} = ?)"
+                    val selectionArgs = arrayOf(displayName, targetRelPath, "$targetRelPath/")
+                    resolver.query(
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        arrayOf(MediaStore.Video.Media._ID),
+                        selection,
+                        selectionArgs,
+                        null
+                    )?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                        while (cursor.moveToNext()) {
+                            val existingUri = ContentUris.withAppendedId(
+                                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                                cursor.getLong(idCol)
+                            )
+                            runCatching { resolver.delete(existingUri, null, null) }
+                        }
+                    }
+                }
+            }
+
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
                 put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SubtitlesCreator")
+                put(MediaStore.Video.Media.RELATIVE_PATH, targetRelPath)
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null

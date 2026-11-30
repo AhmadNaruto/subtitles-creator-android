@@ -49,14 +49,16 @@ fun HomeScreen(
     var customNameInput by remember { mutableStateOf("") }
     var selectedModeTab by remember { mutableStateOf(if (state.batchRunning || state.batchItems.isNotEmpty()) 1 else 0) }
 
+    // Use OpenDocument / OpenMultipleDocuments so Android preserves the real original
+    // filename via OpenableColumns.DISPLAY_NAME instead of Photo Picker numeric IDs.
     val videoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let(vm::onVideoPicked)
     }
 
     val multiVideoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia()
+        contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         vm.onMultipleVideosPicked(uris)
     }
@@ -268,15 +270,11 @@ fun HomeScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            videoPicker.launch(
-                                androidx.activity.result.PickVisualMediaRequest(
-                                    ActivityResultContracts.PickVisualMedia.VideoOnly
-                                )
-                            )
+                            videoPicker.launch(arrayOf("video/*", "application/x-matroska"))
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (state.videoFile == null) "Pilih Video dari Galeri" else "Ganti Video")
+                        Text(if (state.videoFile == null) "Pilih File Video" else "Ganti Video")
                     }
                 }
             }
@@ -329,7 +327,7 @@ fun HomeScreen(
 
                     if (state.batchItems.isEmpty()) {
                         Text(
-                            text = "Belum ada video di antrean. Anda dapat memilih beberapa video sekaligus dari galeri untuk diproses secara otomatis berurutan.",
+                            text = "Belum ada video di antrean. Anda dapat memilih beberapa file video sekaligus untuk diproses secara otomatis berurutan.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -377,16 +375,12 @@ fun HomeScreen(
 
                     OutlinedButton(
                         onClick = {
-                            multiVideoPicker.launch(
-                                androidx.activity.result.PickVisualMediaRequest(
-                                    ActivityResultContracts.PickVisualMedia.VideoOnly
-                                )
-                            )
+                            multiVideoPicker.launch(arrayOf("video/*", "application/x-matroska"))
                         },
                         enabled = !state.batchRunning,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("+ Tambah Video (Pilih Banyak dari Galeri)")
+                        Text("+ Tambah Video (Pilih Banyak File)")
                     }
                 }
             }

@@ -229,8 +229,13 @@ class PipelineService : Service() {
         activeJob = scope.launch {
             acquireWakeLock()
             try {
-                val subs = PipelineStore.current().subtitles
-                if (subs.isEmpty()) { stopSelf(); return@launch }
+                val curState = PipelineStore.current()
+                val subs = curState.subtitles
+                if (subs.isEmpty()) {
+                    PipelineStore.update { it.copy(exporting = false) }
+                    stopSelf()
+                    return@launch
+                }
 
                 val isMkv = exportType.equals(EXPORT_TYPE_MKV, ignoreCase = true)
                 val typeTag = if (isMkv) EXPORT_TYPE_MKV else EXPORT_TYPE_MP4
@@ -246,6 +251,8 @@ class PipelineService : Service() {
                         exportProgress = 0,
                         exportType = typeTag,
                         exportDetail = detailMsg,
+                        exportedFile = null,
+                        savedUri = null,
                         error = null
                     )
                 }
@@ -263,8 +270,10 @@ class PipelineService : Service() {
                 }
 
                 if (isMkv) {
+                    val subLang = curState.detectedLanguage.takeIf { it.isNotBlank() && it != "auto" }
+                        ?: curState.sourceLanguage
                     PipelineStore.update { it.copy(exportProgress = 25, exportDetail = "Membuat softsub SRT & multiplexing MKV ($orientDesc)...") }
-                    ffmpeg.embedSrtToMkv(videoIn = video, subtitles = subs, mkvOut = out)
+                    ffmpeg.embedSrtToMkv(videoIn = video, subtitles = subs, mkvOut = out, subtitleLang = subLang)
                     PipelineStore.update { it.copy(exportProgress = 90, exportDetail = "Menyimpan file MKV ke galeri...") }
                 } else {
                     val cur = PipelineStore.current()
@@ -438,9 +447,10 @@ class PipelineService : Service() {
 
                         val outputDir = File(applicationContext.filesDir, "output").apply { mkdirs() }
                         val baseName = currentItem.displayName.substringBeforeLast(".")
-                        outMkv = File(outputDir, "${baseName}_subtitled.mkv")
+                        outMkv = File(outputDir, "${baseName}_subtitled_${System.currentTimeMillis()}.mkv")
 
-                        ffmpeg.embedSrtToMkv(videoIn = video, subtitles = finalSubs, mkvOut = outMkv)
+                        val subLang = if (!targetLang.isNullOrBlank() && targetLang != "none") targetLang else result.language
+                        ffmpeg.embedSrtToMkv(videoIn = video, subtitles = finalSubs, mkvOut = outMkv, subtitleLang = subLang)
 
                         // 5. Simpan ke Galeri
                         FileUtils.saveToGallery(applicationContext, outMkv, outMkv.name)

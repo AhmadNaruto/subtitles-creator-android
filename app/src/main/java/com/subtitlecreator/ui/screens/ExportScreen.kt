@@ -163,6 +163,9 @@ fun ExportScreen(
                             pv.player = player
                             pv
                         },
+                        update = { pv ->
+                            if (pv.player !== player) pv.player = player
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

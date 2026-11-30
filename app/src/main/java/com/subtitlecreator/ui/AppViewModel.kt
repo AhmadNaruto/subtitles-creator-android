@@ -290,12 +290,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun export(exportType: String = PipelineService.EXPORT_TYPE_MP4) {
-        val video = state.value.videoFile ?: return
-        if (state.value.subtitles.isEmpty()) return
+        val cur = state.value
+        if (cur.exporting) return
+        val video = cur.videoFile ?: return
+        if (cur.subtitles.isEmpty()) return
+
+        val isMkv = exportType.equals(PipelineService.EXPORT_TYPE_MKV, ignoreCase = true)
+        val typeTag = if (isMkv) PipelineService.EXPORT_TYPE_MKV else PipelineService.EXPORT_TYPE_MP4
+        PipelineStore.update {
+            it.copy(
+                exporting = true,
+                exportProgress = 0,
+                exportType = typeTag,
+                exportDetail = if (isMkv) "Menyiapkan muxing MKV softsub..." else "Menyiapkan render MP4...",
+                exportedFile = null,
+                savedUri = null,
+                error = null
+            )
+        }
         startService(
             action = PipelineService.ACTION_EXPORT,
             videoPath = video.absolutePath,
-            exportType = exportType
+            exportType = typeTag
         )
     }
 

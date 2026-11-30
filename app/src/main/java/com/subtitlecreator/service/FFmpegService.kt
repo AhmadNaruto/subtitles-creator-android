@@ -35,33 +35,47 @@ class FFmpegService(private val context: Context) {
 
     /**
      * Mux video + audio + softsubtitles into an MKV container using stream copy (-c copy).
-     * Fast (seconds), zero quality loss, selectable subtitle track.
+     * Explicitly strips any pre-existing subtitle streams in [videoIn] so [subtitles]
+     * always replaces prior softsubs as the default active track.
      */
     suspend fun embedSrtToMkv(
         videoIn: File,
         subtitles: List<Subtitle>,
-        mkvOut: File
+        mkvOut: File,
+        subtitleLang: String? = null
     ): File = withContext(Dispatchers.IO) {
         if (mkvOut.exists()) mkvOut.delete()
 
         val orientation = FileUtils.getVideoOrientation(videoIn)
         Log.i(TAG, "embedSrtToMkv video orientation: raw=${orientation.rawWidth}x${orientation.rawHeight}, rot=${orientation.rotationDegrees}, display=${orientation.displayWidth}x${orientation.displayHeight}, isVertical=${orientation.isVertical}")
 
+        val srtContent = FileUtils.generateSrtContent(subtitles, groupIntoLines = false)
+        require(srtContent.isNotBlank()) { "Subtitle kosong — tidak dapat membuat file MKV." }
+
+        val isoLang = toIso639Part2(subtitleLang)
         val tempSrt = File(videoIn.parentFile ?: mkvOut.parentFile, "temp_${System.currentTimeMillis()}.srt")
         try {
-            tempSrt.writeText(FileUtils.generateSrtContent(subtitles, groupIntoLines = false))
+            tempSrt.writeText(srtContent, Charsets.UTF_8)
 
-            val rotArgs = if (orientation.rotationDegrees != 0) {
-                "-map_metadata 0 -metadata:s:v:0 rotate=${orientation.rotationDegrees} -display_rotation:v:0 ${orientation.rotationDegrees}"
-            } else {
-                "-map_metadata 0"
+            fun buildMuxCmd(includeDisplayRotation: Boolean): String {
+                val rotArgs = when {
+                    orientation.rotationDegrees != 0 && includeDisplayRotation ->
+                        "-map_metadata 0 -metadata:s:v:0 rotate=${orientation.rotationDegrees} -display_rotation:v:0 ${orientation.rotationDegrees}"
+                    orientation.rotationDegrees != 0 ->
+                        "-map_metadata 0 -metadata:s:v:0 rotate=${orientation.rotationDegrees}"
+                    else -> "-map_metadata 0"
+                }
+                // Map only primary video (0:v:0) + audio streams (0:a?) + new SRT (1:0),
+                // dropping any old embedded subtitles (0:s) or unsupported data tracks (0:d).
+                return "-y -i \"${videoIn.absolutePath}\" -i \"${tempSrt.absolutePath}\" " +
+                    "-map 0:v:0 -map 0:a? -map 1:0 $rotArgs " +
+                    "-c copy -c:s srt -disposition:s:0 default -metadata:s:s:0 language=$isoLang " +
+                    "\"${mkvOut.absolutePath}\""
             }
-            val cmd = "-y -i \"${videoIn.absolutePath}\" -i \"${tempSrt.absolutePath}\" $rotArgs -c copy -c:s srt \"${mkvOut.absolutePath}\""
-            var session = FFmpegKit.execute(cmd)
+
+            var session = FFmpegKit.execute(buildMuxCmd(includeDisplayRotation = true))
             if (!ReturnCode.isSuccess(session.returnCode) && orientation.rotationDegrees != 0) {
-                // Fallback without display_rotation flag if not supported
-                val fallbackCmd = "-y -i \"${videoIn.absolutePath}\" -i \"${tempSrt.absolutePath}\" -map_metadata 0 -metadata:s:v:0 rotate=${orientation.rotationDegrees} -c copy -c:s srt \"${mkvOut.absolutePath}\""
-                session = FFmpegKit.execute(fallbackCmd)
+                session = FFmpegKit.execute(buildMuxCmd(includeDisplayRotation = false))
             }
 
             if (!ReturnCode.isSuccess(session.returnCode)) {
@@ -70,7 +84,7 @@ class FFmpegService(private val context: Context) {
             }
 
             val outOrientation = FileUtils.getVideoOrientation(mkvOut)
-            Log.i(TAG, "Embedded SRT into MKV: ${mkvOut.length() / 1024} KB. Output orientation: display=${outOrientation.displayWidth}x${outOrientation.displayHeight}, isVertical=${outOrientation.isVertical}")
+            Log.i(TAG, "Embedded SRT (${subtitles.size} entries, lang=$isoLang) into MKV: ${mkvOut.length() / 1024} KB. Output orientation: display=${outOrientation.displayWidth}x${outOrientation.displayHeight}, isVertical=${outOrientation.isVertical}")
             if (orientation.isVertical && !outOrientation.isVertical) {
                 Log.w(TAG, "WARNING: Input video was vertical, but MKV output orientation is not detected as vertical!")
             }
@@ -78,6 +92,23 @@ class FFmpegService(private val context: Context) {
             mkvOut
         } finally {
             runCatching { if (tempSrt.exists()) tempSrt.delete() }
+        }
+    }
+
+    private fun toIso639Part2(lang: String?): String {
+        val code = lang?.trim()?.lowercase().orEmpty()
+        return when {
+            code == "id" || code == "in" || code == "ind" -> "ind"
+            code == "en" || code == "eng" -> "eng"
+            code == "ja" || code == "jpn" -> "jpn"
+            code == "ko" || code == "kor" -> "kor"
+            code == "ar" || code == "ara" -> "ara"
+            code.startsWith("zh") || code == "zho" || code == "chi" -> "zho"
+            code == "es" || code == "spa" -> "spa"
+            code == "fr" || code == "fra" || code == "fre" -> "fra"
+            code == "de" || code == "deu" || code == "ger" -> "deu"
+            code == "ru" || code == "rus" -> "rus"
+            else -> "und"
         }
     }
 

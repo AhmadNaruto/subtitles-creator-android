@@ -239,7 +239,7 @@ class WhisperService(context: Context? = null) {
             require(foundFmt && dataOffset >= 0L) { "Invalid WAV: missing fmt or data chunk" }
 
             raf.seek(dataOffset)
-            val totalBytes = (dataSize and 0xFFFF_FFFE_L).toInt()
+            val totalBytes = dataSize.coerceAtMost(Int.MAX_VALUE.toLong()).toInt() and -2
             val totalSamples = totalBytes / 2
             val out = FloatArray(totalSamples)
 

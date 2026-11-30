@@ -240,6 +240,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun translateSubtitles(targetLang: String, onDone: () -> Unit = {}, onError: (String) -> Unit = {}) {
         val curState = state.value
+        if (curState.isTranslating) return
         val sourceItems = if (!curState.hasManualSubtitleEdits && curState.rawWords.isNotEmpty()) {
             curState.rawWords
         } else {
@@ -275,6 +276,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         rawWords = out.words,
                         subtitles = out.subtitles,
+                        detectedLanguage = targetLang,
                         hasManualSubtitleEdits = false,
                         isTranslating = false
                     )

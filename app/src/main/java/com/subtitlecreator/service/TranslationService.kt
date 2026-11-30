@@ -10,6 +10,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.util.concurrent.TimeUnit
 
 /**
@@ -70,13 +72,18 @@ class TranslationService {
         val allTranslatedWords = ArrayList<Subtitle>(items.size)
         val batchSize = 15
         val chunks = sentences.chunked(batchSize)
-        val normalizedSource = normalizeGoogleLang(sourceLang)
+        var effectiveSource = normalizeGoogleLang(sourceLang)
+        if (effectiveSource.equals(targetLang, ignoreCase = true)) {
+            effectiveSource = "auto"
+        }
 
         var processedCount = 0
 
         for ((chunkIdx, chunk) in chunks.withIndex()) {
             val texts = chunk.map { it.sentenceText }
-            val translatedTexts = translateBatchPost(texts, targetLang, normalizedSource)
+            val result = translateBatchPost(texts, targetLang, effectiveSource)
+            effectiveSource = result.usedSourceLang
+            val translatedTexts = result.translations
 
             for (i in chunk.indices) {
                 val block = chunk[i]
@@ -195,20 +202,57 @@ class TranslationService {
 
     private fun normalizeGoogleLang(lang: String): String {
         val clean = lang.trim()
-        if (clean.isEmpty() || clean == "auto") return "auto"
-        return when (clean) {
+        if (clean.isEmpty() || clean.equals("auto", ignoreCase = true)) return "auto"
+        return when (clean.lowercase()) {
             "zh" -> "zh-CN"
+            "in" -> "id"
+            "nn", "nb" -> "no"
             else -> clean
         }
     }
+
+    private data class BatchTranslationResult(
+        val translations: List<String>,
+        val usedSourceLang: String
+    )
 
     private fun translateBatchPost(
         sentences: List<String>,
         targetLang: String,
         sourceLang: String
-    ): List<String> {
-        if (sentences.isEmpty()) return emptyList()
+    ): BatchTranslationResult {
+        if (sentences.isEmpty()) return BatchTranslationResult(emptyList(), sourceLang)
 
+        val firstAttempt = executeTranslateRequest(sentences, targetLang, sourceLang)
+        if (firstAttempt.code == 400 && sourceLang != "auto") {
+            // Whisper may emit a language code Google Translate rejects on `sl`; retry with auto-detect.
+            Log.w(TAG, "HTTP 400 for sl=$sourceLang, retrying with sl=auto")
+            val retryAttempt = executeTranslateRequest(sentences, targetLang, "auto")
+            check(retryAttempt.isSuccessful) { "HTTP ${retryAttempt.code}: Gagal menerjemahkan teks" }
+            return BatchTranslationResult(
+                translations = parseGoogleTranslateBatchResponse(retryAttempt.body, sentences),
+                usedSourceLang = "auto"
+            )
+        }
+
+        check(firstAttempt.isSuccessful) { "HTTP ${firstAttempt.code}: Gagal menerjemahkan teks" }
+        return BatchTranslationResult(
+            translations = parseGoogleTranslateBatchResponse(firstAttempt.body, sentences),
+            usedSourceLang = sourceLang
+        )
+    }
+
+    private data class RawHttpResponse(
+        val code: Int,
+        val isSuccessful: Boolean,
+        val body: String
+    )
+
+    private fun executeTranslateRequest(
+        sentences: List<String>,
+        targetLang: String,
+        sourceLang: String
+    ): RawHttpResponse {
         val formBuilder = FormBody.Builder()
         for (s in sentences) {
             formBuilder.add("q", s.ifEmpty { "-" })
@@ -228,24 +272,67 @@ class TranslationService {
             .build()
 
         client.newCall(req).execute().use { resp ->
-            check(resp.isSuccessful) { "HTTP ${resp.code}: Gagal menerjemahkan teks" }
-            val bodyStr = resp.body?.string().orEmpty()
-            return parseGoogleTranslateBatchResponse(bodyStr, sentences)
+            return RawHttpResponse(
+                code = resp.code,
+                isSuccessful = resp.isSuccessful,
+                body = resp.body?.string().orEmpty()
+            )
         }
     }
 
+    /**
+     * Google Translate `client=dict-chrome-ex` returns:
+     * - `[["translated", "detected_lang"], ...]` when `sl=auto`
+     * - `["translated", ...]` when `sl` is an explicit language code
+     */
     private fun parseGoogleTranslateBatchResponse(jsonStr: String, fallbacks: List<String>): List<String> {
-        val out = mutableListOf<String>()
-        try {
-            val root = JSONArray(jsonStr)
-            for (i in 0 until root.length()) {
-                val item = root.optJSONArray(i)
-                val translated = item?.optString(0).orEmpty().trim()
-                out.add(translated.ifEmpty { fallbacks.getOrElse(i) { "" } })
+        if (fallbacks.isEmpty()) return emptyList()
+        val trimmedJson = jsonStr.trim()
+        check(trimmedJson.isNotEmpty()) { "Respons server terjemahan kosong" }
+
+        val parsed = runCatching { JSONTokener(trimmedJson).nextValue() }
+            .getOrElse { err ->
+                Log.w(TAG, "Gagal parse respons translasi batch: $trimmedJson", err)
+                throw IllegalStateException("Format respons terjemahan tidak valid", err)
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Gagal parse respons translasi batch: $jsonStr", t)
+
+        val out = ArrayList<String>(fallbacks.size)
+        var parsedValidItems = 0
+
+        when (parsed) {
+            is JSONArray -> {
+                for (i in 0 until parsed.length()) {
+                    val text = when (val elem = parsed.opt(i)) {
+                        is String -> elem.trim()
+                        is JSONArray -> elem.optString(0, "").trim()
+                        is JSONObject -> elem.optString("trans", elem.optString("translatedText", "")).trim()
+                        else -> ""
+                    }
+                    if (text.isNotEmpty()) parsedValidItems++
+                    out.add(text.ifEmpty { fallbacks.getOrElse(i) { "" } })
+                }
+            }
+            is JSONObject -> {
+                val sentenceArr = parsed.optJSONArray("sentences")
+                if (sentenceArr != null && fallbacks.size == 1) {
+                    val joined = buildString {
+                        for (i in 0 until sentenceArr.length()) {
+                            append(sentenceArr.optJSONObject(i)?.optString("trans", "").orEmpty())
+                        }
+                    }.trim()
+                    if (joined.isNotEmpty()) {
+                        parsedValidItems++
+                        out.add(joined)
+                    }
+                }
+            }
         }
+
+        if (parsedValidItems == 0) {
+            Log.w(TAG, "Respons terjemahan tidak memuat hasil valid: $trimmedJson")
+            error("Respons terjemahan tidak memuat teks hasil terjemahan")
+        }
+
         while (out.size < fallbacks.size) {
             out.add(fallbacks[out.size])
         }

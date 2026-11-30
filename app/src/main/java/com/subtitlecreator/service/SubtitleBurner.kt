@@ -175,27 +175,45 @@ class SubtitleBurner(private val context: Context) {
 
         private var pointerIndex = 0
 
+        private fun isActiveAt(index: Int, ms: Long): Boolean {
+            val s = subs[index]
+            if (ms < s.startMs) return false
+            val next = subs.getOrNull(index + 1)
+            return if (next != null && next.startMs <= s.endMs) {
+                ms < next.startMs
+            } else {
+                ms <= s.endMs
+            }
+        }
+
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
             if (subs.isEmpty()) return emptyBitmap
             val ms = presentationTimeUs / 1000L
 
             // O(1) fast-path tracking: time increases monotonically during video export
             var sub: Subtitle? = null
-            if (pointerIndex in subs.indices && ms in subs[pointerIndex].startMs..subs[pointerIndex].endMs) {
+            if (pointerIndex in subs.indices && isActiveAt(pointerIndex, ms)) {
                 sub = subs[pointerIndex]
             } else {
-                while (pointerIndex < subs.size && ms > subs[pointerIndex].endMs) {
+                while (pointerIndex < subs.size && ms >= subs[pointerIndex].startMs && !isActiveAt(pointerIndex, ms)) {
                     pointerIndex++
                 }
-                if (pointerIndex in subs.indices && ms in subs[pointerIndex].startMs..subs[pointerIndex].endMs) {
+                if (pointerIndex in subs.indices && isActiveAt(pointerIndex, ms)) {
                     sub = subs[pointerIndex]
                 } else if (pointerIndex >= subs.size || (pointerIndex > 0 && ms < subs[pointerIndex].startMs)) {
                     // Fallback to binary search if seeked backward or out of bounds
-                    val found = subs.binarySearch { s ->
+                    var lo = 0
+                    var hi = subs.lastIndex
+                    var found = -1
+                    while (lo <= hi) {
+                        val mid = (lo + hi) ushr 1
                         when {
-                            ms < s.startMs -> 1
-                            ms > s.endMs -> -1
-                            else -> 0
+                            isActiveAt(mid, ms) -> {
+                                found = mid
+                                break
+                            }
+                            ms < subs[mid].startMs -> hi = mid - 1
+                            else -> lo = mid + 1
                         }
                     }
                     if (found >= 0) {

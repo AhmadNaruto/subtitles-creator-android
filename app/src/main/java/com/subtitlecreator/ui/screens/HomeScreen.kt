@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.*
@@ -143,14 +145,7 @@ fun HomeScreen(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = when (currentSpec.id) {
-                            "tiny-q5_1" -> "⚡ Sangat Cepat & Ringan — Ramah Semua HP Android (~31 MB)"
-                            "base-q5_1" -> "⭐ Rekomendasi Utama — Keseimbangan Kecepatan & Akurasi (~57 MB)"
-                            "small-q5_1" -> "🎯 Akurasi Tinggi — Ideal untuk Kosakata Beragam (~182 MB)"
-                            "medium-q5_0" -> "🔍 Presisi Ekstra — Untuk Audio Menantang (~515 MB)"
-                            "large-v3-turbo-q5" -> "🚀 Flagship Turbo — Untuk Chipset Kelas Atas (~574 MB)"
-                            else -> "🔗 Model Custom: ${currentSpec.url.take(50)}..."
-                        },
+                        text = modelDescription(currentSpec.id, currentSpec.url),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -208,6 +203,12 @@ fun HomeScreen(
                 }
             }
         }
+
+        // Kontrol Jumlah Kata per Subtitle (berlaku untuk Video Tunggal & Batch)
+        WordCountSelectorCard(
+            maxWords = state.maxWordsPerSubtitle,
+            onMaxWordsChange = { vm.setMaxWordsPerSubtitle(it, applyToCurrent = false) }
+        )
 
         // Mode Switcher (Single Video vs Batch Antrean)
         TabRow(
@@ -281,53 +282,11 @@ fun HomeScreen(
             }
 
             // 3. Language Selector Card
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Bahasa Audio Sumber",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Memilih bahasa secara manual membuat transkripsi lebih cepat (~20%) dan mencegah halusinasi deteksi bahasa.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    val languages = listOf(
-                        "auto" to "🌐 Otomatis",
-                        "id" to "🇮🇩 Indonesia",
-                        "en" to "🇬🇧 English",
-                        "ja" to "🇯🇵 日本語",
-                        "ar" to "🇸🇦 العربية",
-                        "ko" to "🇰🇷 한국어",
-                        "zh" to "🇨🇳 中文",
-                        "ms" to "🇲🇾 Melayu",
-                        "es" to "🇪🇸 Español",
-                        "fr" to "🇫🇷 Français",
-                        "de" to "🇩🇪 Deutsch",
-                        "ru" to "🇷🇺 Русский"
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        languages.forEach { (code, label) ->
-                            FilterChip(
-                                selected = state.sourceLanguage == code,
-                                onClick = { vm.setSourceLanguage(code) },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
-                }
-            }
+            SourceLanguageCard(
+                selectedLanguage = state.sourceLanguage,
+                description = "Memilih bahasa secara manual membuat transkripsi lebih cepat (~20%) dan mencegah salah deteksi di awal klip.",
+                onSelectLanguage = vm::setSourceLanguage
+            )
 
             Spacer(Modifier.height(8.dp))
 
@@ -433,53 +392,11 @@ fun HomeScreen(
             }
 
             // 2. Audio Source Language Selector
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Bahasa Audio Sumber",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Pilih bahasa percakapan dalam video agar deteksi Whisper lebih akurat.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    val languages = listOf(
-                        "auto" to "🌐 Otomatis",
-                        "id" to "🇮🇩 Indonesia",
-                        "en" to "🇬🇧 English",
-                        "ja" to "🇯🇵 日本語",
-                        "ar" to "🇸🇦 العربية",
-                        "ko" to "🇰🇷 한국어",
-                        "zh" to "🇨🇳 中文",
-                        "ms" to "🇲🇾 Melayu",
-                        "es" to "🇪🇸 Español",
-                        "fr" to "🇫🇷 Français",
-                        "de" to "🇩🇪 Deutsch",
-                        "ru" to "🇷🇺 Русский"
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        languages.forEach { (code, label) ->
-                            FilterChip(
-                                selected = state.sourceLanguage == code,
-                                onClick = { vm.setSourceLanguage(code) },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
-                }
-            }
+            SourceLanguageCard(
+                selectedLanguage = state.sourceLanguage,
+                description = "Pilih bahasa percakapan dalam video agar deteksi Whisper lebih cepat dan akurat.",
+                onSelectLanguage = vm::setSourceLanguage
+            )
 
             // 3. Batch Target Translation Language Selector
             Card(
@@ -680,14 +597,7 @@ fun HomeScreen(
                                 }
 
                                 Text(
-                                    text = when (spec.id) {
-                                        "tiny-q5_1" -> "⚡ Paling ringan, hemat baterai, cocok untuk semua HP."
-                                        "base-q5_1" -> "⭐ Rekomendasi: pas antara kecepatan dan akurasi."
-                                        "small-q5_1" -> "🎯 Akurasi tinggi, bagus untuk ucapan cepat."
-                                        "medium-q5_0" -> "🔍 Presisi tinggi, membutuhkan RAM lebih besar."
-                                        "large-v3-turbo-q5" -> "🚀 Akurasi maksimal, direkomendasikan untuk Snapdragon 8 Gen."
-                                        else -> "🔗 Custom Model (Link manual)"
-                                    },
+                                    text = modelDescription(spec.id, spec.url),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -776,5 +686,180 @@ fun HomeScreen(
                 }
             }
         )
+    }
+}
+
+private fun modelDescription(id: String, url: String): String = when (id) {
+    "tiny-q5_1" -> "⚡ Paling ringan & hemat RAM — cocok untuk semua HP (~32 MB)"
+    "tiny-q8_0" -> "⚡ Ringan + KleidiAI DOTPROD — lebih akurat dari Q5 (~43 MB)"
+    "base-q5_1" -> "⭐ Rekomendasi HP menengah (Helio G96, dll.) — cepat & seimbang (~59 MB)"
+    "base-q8_0" -> "⭐ KleidiAI DOTPROD + akurasi setara FP16 — sangat bagus untuk base (~81 MB)"
+    "small-q5_1" -> "🎯 Akurasi tinggi untuk dialog cepat / drama (~190 MB)"
+    "small-q8_0" -> "🎯 KleidiAI DOTPROD + akurasi terbaik kelas Small (~264 MB)"
+    "medium-q5" -> "🔍 Presisi ekstra untuk audio menantang, lebih lambat di CPU (~539 MB)"
+    "large-v3-turbo-q5" -> "🚀 Akurasi maksimal, disarankan chipset flagship (~574 MB)"
+    "large-v3-turbo-q8_0" -> "🚀 Akurasi tertinggi + KleidiAI, butuh RAM besar (~874 MB)"
+    else -> "🔗 Model Custom: ${url.take(50)}"
+}
+
+@Composable
+private fun WordCountSelectorCard(
+    maxWords: Int,
+    onMaxWordsChange: (Int) -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Jumlah Kata per Subtitle",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "Maks. $maxWords kata",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = "Untuk video pendek / short drama, 2–3 kata paling pas agar dialog cepat terbaca dan tidak menumpuk di layar vertikal.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            val presets = listOf(
+                1 to "1 Kata (Dinamis)",
+                3 to "2–3 Kata • Short Drama",
+                5 to "4–5 Kata (Rapi)",
+                7 to "6–7 Kata (Kalimat)"
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                presets.forEach { (value, label) ->
+                    val isSelected = when (value) {
+                        1 -> maxWords == 1
+                        3 -> maxWords in 2..3
+                        5 -> maxWords in 4..5
+                        else -> maxWords >= 6
+                    }
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onMaxWordsChange(value) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Atur batas tepat (bisa diubah lagi di Editor):",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalIconButton(
+                        onClick = { onMaxWordsChange((maxWords - 1).coerceAtLeast(1)) },
+                        enabled = maxWords > 1,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Default.Remove, contentDescription = "Kurangi kata", modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = "$maxWords",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    FilledTonalIconButton(
+                        onClick = { onMaxWordsChange((maxWords + 1).coerceAtMost(10)) },
+                        enabled = maxWords < 10,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Tambah kata", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceLanguageCard(
+    selectedLanguage: String,
+    description: String,
+    onSelectLanguage: (String) -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "Bahasa Audio Sumber",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            val languages = listOf(
+                "auto" to "🌐 Otomatis",
+                "id" to "🇮🇩 Indonesia",
+                "en" to "🇬🇧 English",
+                "ja" to "🇯🇵 日本語",
+                "ar" to "🇸🇦 العربية",
+                "ko" to "🇰🇷 한국어",
+                "zh" to "🇨🇳 中文",
+                "ms" to "🇲🇾 Melayu",
+                "es" to "🇪🇸 Español",
+                "fr" to "🇫🇷 Français",
+                "de" to "🇩🇪 Deutsch",
+                "ru" to "🇷🇺 Русский"
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                languages.forEach { (code, label) ->
+                    FilterChip(
+                        selected = selectedLanguage == code,
+                        onClick = { onSelectLanguage(code) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+        }
     }
 }

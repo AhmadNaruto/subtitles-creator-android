@@ -168,77 +168,36 @@ object FileUtils {
      */
     fun generateSrtContent(subtitles: List<Subtitle>, groupIntoLines: Boolean = false): String {
         if (subtitles.isEmpty()) return ""
+        val items = if (groupIntoLines) {
+            com.subtitlecreator.service.SubtitleChunker.groupWords(subtitles, maxWords = 6, isVertical = false)
+        } else {
+            subtitles
+        }
+
         val sb = StringBuilder()
-
-        if (!groupIntoLines) {
-            var idx = 1
-            for (sub in subtitles) {
-                val txt = sub.text.trim()
-                if (txt.isNotEmpty()) {
-                    val start = maxOf(0L, sub.startMs)
-                    val end = maxOf(start + 200L, sub.endMs)
-                    sb.append(idx++).append("\n")
-                    sb.append(formatSrtTime(start)).append(" --> ").append(formatSrtTime(end)).append("\n")
-                    sb.append(txt).append("\n\n")
+        var idx = 1
+        for (i in items.indices) {
+            val sub = items[i]
+            val txt = sub.text.trim()
+            if (txt.isEmpty()) continue
+            val start = maxOf(0L, sub.startMs)
+            var end = maxOf(start + 150L, sub.endMs)
+            var nextStart: Long? = null
+            for (j in i + 1 until items.size) {
+                if (items[j].text.isNotBlank()) {
+                    nextStart = items[j].startMs
+                    break
                 }
             }
-            return sb.toString()
-        }
-
-        var blockIndex = 1
-        val currentWords = mutableListOf<String>()
-        var currentStart = -1L
-        var currentEnd = -1L
-
-        fun flushBlock() {
-            if (currentWords.isEmpty() || currentStart < 0) return
-            val text = currentWords.joinToString(" ").trim()
-            if (text.isNotEmpty()) {
-                val safeStart = maxOf(0L, currentStart)
-                val safeEnd = maxOf(safeStart + 500L, currentEnd)
-                sb.append(blockIndex++).append("\n")
-                sb.append(formatSrtTime(safeStart)).append(" --> ").append(formatSrtTime(safeEnd)).append("\n")
-                sb.append(text).append("\n\n")
+            if (nextStart != null && nextStart > start) {
+                end = minOf(end, nextStart)
             }
-            currentWords.clear()
-            currentStart = -1L
-            currentEnd = -1L
+            if (end <= start) end = start + 120L
+
+            sb.append(idx++).append("\n")
+            sb.append(formatSrtTime(start)).append(" --> ").append(formatSrtTime(end)).append("\n")
+            sb.append(txt).append("\n\n")
         }
-
-        for (sub in subtitles) {
-            val text = sub.text.trim()
-            if (text.isEmpty()) continue
-
-            if (currentStart == -1L) {
-                currentStart = maxOf(0L, sub.startMs)
-                currentEnd = maxOf(currentStart + 200L, sub.endMs)
-                currentWords.add(text)
-            } else {
-                val gap = sub.startMs - currentEnd
-                val isPunctuationEnd = currentWords.lastOrNull()?.let {
-                    it.endsWith(".") || it.endsWith("?") || it.endsWith("!") || it.endsWith(";")
-                } ?: false
-                val totalChars = currentWords.sumOf { it.length } + text.length
-
-                // Break subtitle into a new block if:
-                // - natural pause (> 650 ms)
-                // - sentence end punctuation
-                // - line getting too long (> 8 words or > 40 chars)
-                // - block total duration exceeds 5.5 seconds
-                val blockDuration = sub.endMs - currentStart
-                if (gap > 650 || isPunctuationEnd || currentWords.size >= 8 || totalChars > 42 || blockDuration > 5500) {
-                    flushBlock()
-                    currentStart = maxOf(0L, sub.startMs)
-                    currentEnd = maxOf(currentStart + 200L, sub.endMs)
-                    currentWords.add(text)
-                } else {
-                    currentEnd = maxOf(currentEnd, sub.endMs)
-                    currentWords.add(text)
-                }
-            }
-        }
-        flushBlock()
-
         return sb.toString()
     }
 

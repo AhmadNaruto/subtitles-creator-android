@@ -3,35 +3,39 @@ package com.subtitlecreator.service
 import android.content.Context
 import android.util.Log
 import com.subtitlecreator.jni.WhisperLib
-import com.subtitlecreator.model.Subtitle
 import com.subtitlecreator.model.TranscriptionResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Orchestrates model load → PCM decode → voice activity detection (Silero VAD)
- * → whisper.cpp call → post-processing.
+ * Orchestrates model load → RIFF/WAV PCM decode → native Silero VAD
+ * → whisper.cpp call → word sanitization & configurable phrase chunking.
  *
- * Word-timing strategy: whisper.cpp is invoked with split_on_word=true + max_len=1 so
- * each returned segment is one word with native timestamps. We then:
- *   1) merge compound fragments (punctuation, leading/trailing quotes) back into their neighbour
- *   2) enforce a minimum visible duration so subtitles don't flash
+ * Shared as a process singleton so consecutive short-video transcriptions reuse the
+ * loaded Whisper model and native Silero VAD context without reloading from flash.
  */
 class WhisperService(context: Context? = null) {
 
     private var ctxPtr: Long = 0L
     private var loadedModelPath: String? = null
     private var appContext: Context? = context?.applicationContext
+    private val mutex = Mutex()
+    private val busy = AtomicBoolean(false)
 
     fun setContext(context: Context) {
         if (appContext == null) {
             appContext = context.applicationContext
         }
     }
+
+    fun isBusy(): Boolean = busy.get()
 
     private fun getNativeVadModelPath(): String? {
         val ctx = appContext ?: return null
@@ -53,101 +57,192 @@ class WhisperService(context: Context? = null) {
         return if (target.exists() && target.length() > 0) target.absolutePath else null
     }
 
-    fun ensureLoaded(modelFile: File) {
-        if (ctxPtr != 0L && loadedModelPath == modelFile.absolutePath) return
-        if (ctxPtr != 0L) {
-            release()
+    suspend fun ensureLoaded(modelFile: File) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (ctxPtr != 0L && loadedModelPath == modelFile.absolutePath) return@withContext
+            if (ctxPtr != 0L) {
+                WhisperLib.free(ctxPtr)
+                ctxPtr = 0L
+                loadedModelPath = null
+            }
+            require(modelFile.exists()) { "Model file missing: ${modelFile.absolutePath}" }
+            ctxPtr = WhisperLib.init(modelFile.absolutePath)
+            loadedModelPath = modelFile.absolutePath
+            Log.i(TAG, "Loaded: ${modelFile.name} (${modelFile.length() / 1024 / 1024} MB)")
         }
-        require(modelFile.exists()) { "Model file missing: ${modelFile.absolutePath}" }
-        ctxPtr = WhisperLib.init(modelFile.absolutePath)
-        loadedModelPath = modelFile.absolutePath
-        Log.i(TAG, "Loaded: ${modelFile.name} (${modelFile.length() / 1024 / 1024} MB)")
+    }
+
+    fun releaseIfModel(modelFile: File): Boolean {
+        if (loadedModelPath != modelFile.absolutePath) return false
+        return releaseIfIdle()
+    }
+
+    fun releaseIfIdle(): Boolean {
+        if (busy.get()) return false
+        if (!mutex.tryLock()) return false
+        try {
+            if (ctxPtr != 0L && !busy.get()) {
+                WhisperLib.free(ctxPtr)
+                ctxPtr = 0L
+                loadedModelPath = null
+                Log.i(TAG, "Released idle Whisper context from memory")
+                return true
+            }
+            return false
+        } finally {
+            mutex.unlock()
+        }
     }
 
     fun release() {
-        if (ctxPtr != 0L) {
-            WhisperLib.free(ctxPtr)
-            ctxPtr = 0L
-            loadedModelPath = null
+        if (mutex.tryLock()) {
+            try {
+                if (ctxPtr != 0L) {
+                    WhisperLib.free(ctxPtr)
+                    ctxPtr = 0L
+                    loadedModelPath = null
+                }
+            } finally {
+                mutex.unlock()
+            }
         }
     }
 
     suspend fun transcribe(
         wav16kMono: File,
         language: String = "auto",
-        nThreads: Int = 6,
+        nThreads: Int = 4,
         useVad: Boolean = true,
+        maxWordsPerSubtitle: Int = 3,
+        isVertical: Boolean = true,
         onStatusUpdate: (String) -> Unit = {},
         onProgress: (Int) -> Unit = {}
-    ): TranscriptionResult = withContext(Dispatchers.Default) {
-        check(ctxPtr != 0L) { "Model not loaded — call ensureLoaded() first" }
+    ): TranscriptionResult = mutex.withLock {
+        withContext(Dispatchers.Default) {
+            check(ctxPtr != 0L) { "Model not loaded — call ensureLoaded() first" }
+            busy.set(true)
+            try {
+                onStatusUpdate("Membaca & decode data audio WAV...")
+                val pcm = readWavPcmFloat(wav16kMono)
+                val totalSec = (pcm.size / 16000.0).toInt()
+                val min = totalSec / 60
+                val sec = totalSec % 60
+                val durStr = if (min > 0) "${min}m ${sec}s" else "${sec}s"
+                Log.i(TAG, "Decoded ${pcm.size} samples ($durStr)")
 
-        onStatusUpdate("Membaca & decode data audio WAV...")
-        val pcm = readWavPcmFloat(wav16kMono)
-        val totalSec = (pcm.size / 16000.0).toInt()
-        val min = totalSec / 60
-        val sec = totalSec % 60
-        val durStr = if (min > 0) "${min}m ${sec}s" else "${sec}s"
-        Log.i(TAG, "Decoded ${pcm.size} samples ($durStr)")
+                val vadPath = if (useVad) getNativeVadModelPath() else null
+                if (vadPath != null) {
+                    onStatusUpdate("Mentranskripsi dengan Whisper AI + Native Silero VAD ($durStr audio)...")
+                    Log.i(TAG, "Transcribing with native whisper.cpp VAD ($vadPath)")
+                } else {
+                    onStatusUpdate("Menjalankan Whisper AI pada $durStr audio...")
+                    Log.i(TAG, "Transcribing continuous audio without VAD")
+                }
 
-        val vadPath = if (useVad) getNativeVadModelPath() else null
-        if (vadPath != null) {
-            onStatusUpdate("Mentranskripsi dengan Whisper AI + Native Silero VAD ($durStr audio)...")
-            Log.i(TAG, "Transcribing with native whisper.cpp VAD ($vadPath)")
-        } else {
-            onStatusUpdate("Menjalankan Whisper AI pada $durStr audio...")
-            Log.i(TAG, "Transcribing continuous audio without VAD")
-        }
+                val vadLabel = if (vadPath != null) " (Silero VAD)" else ""
+                val raw = WhisperLib.transcribe(
+                    ctxPtr = ctxPtr,
+                    pcm = pcm,
+                    language = language,
+                    nThreads = nThreads,
+                    translate = false,
+                    vadModelPath = vadPath,
+                    onProgress = { p ->
+                        onProgress(p)
+                        onStatusUpdate("Mentranskripsi $durStr audio$vadLabel: $p%")
+                    }
+                )
 
-        val vadLabel = if (vadPath != null) " (Silero VAD)" else ""
-        val raw = WhisperLib.transcribe(
-            ctxPtr = ctxPtr,
-            pcm = pcm,
-            language = language,
-            nThreads = nThreads,
-            translate = false,
-            vadModelPath = vadPath,
-            onProgress = { p ->
-                onProgress(p)
-                onStatusUpdate("Mentranskripsi $durStr audio$vadLabel: $p%")
+                val detectedLang = if (language == "auto") {
+                    WhisperLib.detectedLanguage(ctxPtr)?.takeIf { it.isNotBlank() } ?: "auto"
+                } else {
+                    language
+                }
+
+                val sanitizedWords = SubtitleChunker.sanitizeRawWords(raw)
+                val phrases = SubtitleChunker.groupWords(
+                    words = sanitizedWords,
+                    maxWords = maxWordsPerSubtitle,
+                    isVertical = isVertical
+                )
+
+                TranscriptionResult(
+                    language = detectedLang,
+                    subtitles = phrases,
+                    rawWords = sanitizedWords
+                )
+            } finally {
+                busy.set(false)
             }
-        )
-
-        // whisper's t0 marks where the word starts — trust it.
-        // whisper's t1 often gets stretched to the next event (next word / end of
-        // chunk), so the last word before a pause can occupy 5+ seconds of silence.
-        // Cap each word's duration to a per-character budget.
-        val merged = mergeCompoundFragments(raw)
-        val sanitized = sanitizeAndCapTimestamps(merged)
-        val phrases = groupWordsIntoPhrases(sanitized)
-
-        TranscriptionResult(
-            language = language,
-            subtitles = phrases
-        )
+        }
     }
 
-
-    /** Decode a 16kHz mono PCM16 WAV file into a float32 array normalized to [-1, 1]. */
+    /**
+     * Decode a 16kHz mono PCM16 WAV file into a float32 array normalized to [-1, 1],
+     * scanning RIFF chunks properly so non-44-byte headers (LIST/INFO/JUNK) never corrupt PCM.
+     */
     private fun readWavPcmFloat(wav: File): FloatArray {
         RandomAccessFile(wav, "r").use { raf ->
-            val header = ByteArray(44)
-            raf.readFully(header)
+            val fileLen = raf.length()
+            require(fileLen >= 44L) { "WAV file too small: $fileLen bytes" }
 
-            val hb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
-            require(hb.getInt(0) == 0x46464952) { "Not a RIFF/WAV file" }
-            val sampleRate = hb.getInt(24)
-            val numChannels = hb.getShort(22).toInt()
-            val bitsPerSample = hb.getShort(34).toInt()
-            require(sampleRate == 16000) { "Expected 16kHz WAV, got ${sampleRate}Hz" }
-            require(numChannels == 1) { "Expected mono WAV, got $numChannels channels" }
-            require(bitsPerSample == 16) { "Expected PCM16, got $bitsPerSample bps" }
+            val riff = ByteArray(12)
+            raf.readFully(riff)
+            val rb = ByteBuffer.wrap(riff).order(ByteOrder.LITTLE_ENDIAN)
+            require(rb.getInt(0) == 0x46464952) { "Not a RIFF/WAV file" }
+            require(rb.getInt(8) == 0x45564157) { "Not a WAVE file" }
 
-            val totalBytes = (raf.length() - 44).toInt()
+            var foundFmt = false
+            var dataOffset = -1L
+            var dataSize = 0L
+
+            val chunkHeader = ByteArray(8)
+            val hb = ByteBuffer.wrap(chunkHeader).order(ByteOrder.LITTLE_ENDIAN)
+
+            while (raf.filePointer + 8L <= fileLen) {
+                raf.readFully(chunkHeader)
+                val chunkId = hb.getInt(0)
+                val chunkSize = hb.getInt(4).toLong() and 0xFFFF_FFFFL
+                val payloadStart = raf.filePointer
+
+                when (chunkId) {
+                    0x20746D66 -> { // "fmt "
+                        require(chunkSize >= 16L) { "Invalid fmt chunk size: $chunkSize" }
+                        val fmt = ByteArray(16)
+                        raf.readFully(fmt)
+                        val fb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
+                        val audioFormat = fb.getShort(0).toInt() and 0xFFFF
+                        val numChannels = fb.getShort(2).toInt() and 0xFFFF
+                        val sampleRate = fb.getInt(4)
+                        val bitsPerSample = fb.getShort(14).toInt() and 0xFFFF
+                        require(audioFormat == 1) { "Expected PCM format (1), got $audioFormat" }
+                        require(sampleRate == 16000) { "Expected 16kHz WAV, got ${sampleRate}Hz" }
+                        require(numChannels == 1) { "Expected mono WAV, got $numChannels channels" }
+                        require(bitsPerSample == 16) { "Expected PCM16, got $bitsPerSample bps" }
+                        foundFmt = true
+                        val skipRest = payloadStart + chunkSize + (chunkSize and 1L)
+                        raf.seek(minOf(skipRest, fileLen))
+                    }
+                    0x61746164 -> { // "data"
+                        dataOffset = payloadStart
+                        dataSize = minOf(chunkSize, fileLen - payloadStart)
+                        break
+                    }
+                    else -> {
+                        val nextPos = payloadStart + chunkSize + (chunkSize and 1L)
+                        if (nextPos <= payloadStart || nextPos > fileLen) break
+                        raf.seek(nextPos)
+                    }
+                }
+            }
+
+            require(foundFmt && dataOffset >= 0L) { "Invalid WAV: missing fmt or data chunk" }
+
+            raf.seek(dataOffset)
+            val totalBytes = (dataSize and 0xFFFF_FFFE_L).toInt()
             val totalSamples = totalBytes / 2
             val out = FloatArray(totalSamples)
 
-            // Stream decode with small 32KB buffer to prevent heap memory exhaustion on long videos
             val chunkBytes = ByteArray(32768)
             val chunkBuffer = ByteBuffer.wrap(chunkBytes).order(ByteOrder.LITTLE_ENDIAN)
             var sampleIdx = 0
@@ -167,177 +262,21 @@ class WhisperService(context: Context? = null) {
         }
     }
 
-    /**
-     * whisper.cpp can emit bare punctuation or leading-apostrophe fragments as their own
-     * "word" when max_len=1. Glue those back onto their lexical neighbour.
-     */
-    private fun mergeCompoundFragments(raw: List<WhisperLib.RawSegment>): List<Subtitle> {
-        if (raw.isEmpty()) return emptyList()
-        val out = ArrayList<Subtitle>(raw.size)
-        for (seg in raw) {
-            val txt = seg.text.trim()
-            if (txt.isEmpty() || txt == "[BLANK_AUDIO]" || txt.startsWith("(") && txt.endsWith(")")) {
-                continue
+    companion object {
+        private const val TAG = "WhisperService"
+
+        @Volatile
+        private var sharedInstance: WhisperService? = null
+
+        fun getInstance(context: Context): WhisperService {
+            val existing = sharedInstance
+            if (existing != null) {
+                existing.setContext(context)
+                return existing
             }
-            val isFragment = txt.all { !it.isLetterOrDigit() }
-                || txt.startsWith("'")
-                || txt.startsWith("-")
-            if (isFragment && out.isNotEmpty()) {
-                val last = out.removeAt(out.size - 1)
-                out += last.copy(
-                    text = (last.text + " " + txt).replace("  ", " ").trim(),
-                    endMs = maxOf(last.endMs, seg.endMs)
-                )
-            } else {
-                out += Subtitle(text = txt, startMs = seg.startMs, endMs = seg.endMs)
+            return synchronized(this) {
+                sharedInstance ?: WhisperService(context.applicationContext).also { sharedInstance = it }
             }
         }
-        return out
     }
-
-    /**
-     * Fix timing synchronization:
-     * 1. ALWAYS TRUST `startMs` (t0) from Whisper! This is the exact moment speech sounds begin.
-     *    Never shift startMs forward, as doing so causes subtitles to appear noticeably late.
-     * 2. Whisper's `endMs` (t1) frequently stretches across long trailing pauses/silences until
-     *    the next speech chunk. We cap `endMs` so words disappear after reasonable duration
-     *    and never overlap the next spoken word.
-     * 3. Ensure timestamps are strictly valid (startMs < endMs, non-negative).
-     */
-    private fun sanitizeAndCapTimestamps(subs: List<Subtitle>): List<Subtitle> {
-        if (subs.isEmpty()) return emptyList()
-        val out = ArrayList<Subtitle>(subs.size)
-
-        var lastValidStart = 0L
-
-        for (i in subs.indices) {
-            val cur = subs[i]
-            val text = cur.text.trim()
-            if (text.isEmpty()) continue
-
-            // Ensure startMs is non-negative and monotonically non-decreasing
-            val cleanStart = maxOf(lastValidStart, maxOf(0L, cur.startMs))
-            lastValidStart = cleanStart
-
-            // Maximum natural duration for a single word based on character count
-            val maxWordDuration = (350 + text.length * 100).toLong().coerceIn(600, 2500)
-
-            // Cap endMs to prevent it stretching across 5+ seconds of trailing silence
-            var cleanEnd = minOf(cur.endMs, cleanStart + maxWordDuration)
-
-            // Prevent overlapping with the start of the next spoken word
-            val nextSub = subs.getOrNull(i + 1)
-            if (nextSub != null && nextSub.startMs > cleanStart) {
-                cleanEnd = minOf(cleanEnd, nextSub.startMs)
-            }
-
-            // Guarantee a visible minimum duration of at least 150ms
-            if (cleanEnd <= cleanStart) {
-                cleanEnd = cleanStart + 150L
-            }
-
-            out += Subtitle(text = text, startMs = cleanStart, endMs = cleanEnd)
-        }
-        return out
-    }
-
-    /**
-     * Groups individual word-level subtitles into natural, readable subtitle phrases/sentences.
-     *
-     * Adheres to professional subtitling guidelines (Netflix / BBC / EBU standards):
-     * 1. Max length: ~32-38 characters per phrase (keeps text concise and readable).
-     * 2. Max words: 4-7 words per phrase (avoids long cognitive chunks).
-     * 3. Max duration: 3.5 to 4.0 seconds max per phrase.
-     * 4. Split on natural pauses: Silence gap >= 380 ms between words triggers a break.
-     * 5. Split on linguistic boundaries: Sentence-ending punctuation (. ? ! ... or Asian equivalents)
-     *    or clause markers (, ; : -) when phrase has reasonable length (>= 3 words).
-     * 6. Minimum display time: At least 1000ms duration (or until next speech starts) to prevent visual flashing.
-     */
-    private fun groupWordsIntoPhrases(
-        words: List<Subtitle>,
-        maxChars: Int = 36,
-        maxWords: Int = 7,
-        maxDurationMs: Long = 4000L,
-        pauseThresholdMs: Long = 380L,
-        minDurationMs: Long = 1000L
-    ): List<Subtitle> {
-        if (words.isEmpty()) return emptyList()
-
-        val out = ArrayList<Subtitle>()
-        val currentGroup = ArrayList<Subtitle>()
-
-        fun flushGroup(nextWordStartMs: Long?) {
-            if (currentGroup.isEmpty()) return
-            val phraseText = currentGroup.joinToString(" ") { it.text.trim() }.replace("  ", " ").trim()
-            if (phraseText.isNotEmpty()) {
-                val start = currentGroup.first().startMs
-                var end = currentGroup.last().endMs
-
-                // Ensure comfortable reading duration (Netflix minimum ~833-1000ms)
-                if (end - start < minDurationMs) {
-                    end = start + minDurationMs
-                }
-
-                // Prevent overlapping with the start of the next subtitle card
-                if (nextWordStartMs != null && nextWordStartMs > start) {
-                    end = minOf(end, nextWordStartMs)
-                }
-
-                if (end <= start) {
-                    end = start + 300L
-                }
-
-                out.add(Subtitle(text = phraseText, startMs = start, endMs = end))
-            }
-            currentGroup.clear()
-        }
-
-        for (i in words.indices) {
-            val word = words[i]
-            val text = word.text.trim()
-            if (text.isEmpty()) continue
-
-            if (currentGroup.isEmpty()) {
-                currentGroup.add(word)
-            } else {
-                val prevWord = currentGroup.last()
-                val gap = word.startMs - prevWord.endMs
-                val prevText = prevWord.text.trim()
-
-                // Condition 1: Natural silence pause between words
-                val isPause = gap >= pauseThresholdMs
-
-                // Condition 2: Sentence-ending punctuation
-                val isTerminalPunctuation = prevText.endsWith(".") || prevText.endsWith("?") ||
-                        prevText.endsWith("!") || prevText.endsWith("...") ||
-                        prevText.endsWith("。") || prevText.endsWith("？") || prevText.endsWith("！")
-
-                // Condition 3: Clause punctuation (, ; : -) if phrase already has at least 3 words
-                val isClauseBreak = (prevText.endsWith(",") || prevText.endsWith(";") ||
-                        prevText.endsWith(":") || prevText.endsWith("-") || prevText.endsWith("，")) &&
-                        currentGroup.size >= 3
-
-                // Condition 4: Character count limit
-                val totalCharsWithCandidate = currentGroup.sumOf { it.text.length } + currentGroup.size + text.length
-                val isTooLong = totalCharsWithCandidate > maxChars
-
-                // Condition 5: Word count limit
-                val isTooManyWords = currentGroup.size >= maxWords
-
-                // Condition 6: Total duration limit
-                val groupDuration = word.endMs - currentGroup.first().startMs
-                val isTooLongDuration = groupDuration > maxDurationMs
-
-                if (isPause || isTerminalPunctuation || isClauseBreak || isTooLong || isTooManyWords || isTooLongDuration) {
-                    flushGroup(nextWordStartMs = word.startMs)
-                }
-                currentGroup.add(word)
-            }
-        }
-
-        flushGroup(nextWordStartMs = null)
-        return out
-    }
-
-    companion object { private const val TAG = "WhisperService" }
 }

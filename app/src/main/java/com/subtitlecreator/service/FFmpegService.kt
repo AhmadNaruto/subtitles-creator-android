@@ -19,7 +19,8 @@ class FFmpegService(private val context: Context) {
         if (wavOut.exists()) wavOut.delete()
         // Use aresample=async=1000:first_pts=0 to ensure the audio timeline precisely
         // aligns with video presentation timestamps (PTS=0) and prevents drift over long videos (10+ min).
-        val cmd = "-y -i \"${videoIn.absolutePath}\" -vn -af \"aresample=async=1000:first_pts=0\" -ac 1 -ar 16000 -c:a pcm_s16le \"${wavOut.absolutePath}\""
+        // Strip metadata so FFmpeg writes a clean PCM WAV without extra LIST/INFO chunks.
+        val cmd = "-y -i \"${videoIn.absolutePath}\" -vn -map_metadata -1 -af \"aresample=async=1000:first_pts=0\" -ac 1 -ar 16000 -c:a pcm_s16le \"${wavOut.absolutePath}\""
         val session = FFmpegKit.execute(cmd)
         if (!ReturnCode.isSuccess(session.returnCode)) {
             val logs = session.allLogsAsString.orEmpty()

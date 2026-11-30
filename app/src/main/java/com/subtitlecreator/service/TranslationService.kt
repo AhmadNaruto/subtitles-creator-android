@@ -13,20 +13,26 @@ import org.json.JSONArray
 import java.util.concurrent.TimeUnit
 
 /**
- * Service to translate subtitles using Google Translate Web (client=dict-chrome-ex)
- * with CapCut-style phrase grouping to ensure 100% natural grammatical context and idiomatic fluency.
+ * Translates subtitles using Google Translate Web (client=dict-chrome-ex) at full
+ * sentence granularity for natural grammar, then distributes translated words across
+ * the original timeline and re-chunks them to match the user's [maxWordsPerSubtitle].
  */
 class TranslationService {
 
     data class Language(val code: String, val name: String, val flag: String)
+
+    data class TranslationOutput(
+        val subtitles: List<Subtitle>,
+        val words: List<Subtitle>
+    )
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    private data class PhraseBlock(
-        val originalSubs: List<Subtitle>,
+    private data class SentenceBlock(
+        val itemCount: Int,
         val sentenceText: String,
         val startMs: Long,
         val endMs: Long
@@ -35,105 +41,172 @@ class TranslationService {
     suspend fun translateSubtitles(
         subtitles: List<Subtitle>,
         targetLang: String,
+        sourceLang: String = "auto",
+        maxWordsPerSubtitle: Int = 3,
+        isVertical: Boolean = true,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
-    ): List<Subtitle> = withContext(Dispatchers.IO) {
-        if (subtitles.isEmpty()) return@withContext emptyList()
+    ): List<Subtitle> {
+        return translateWithWords(
+            items = subtitles,
+            targetLang = targetLang,
+            sourceLang = sourceLang,
+            maxWordsPerSubtitle = maxWordsPerSubtitle,
+            isVertical = isVertical,
+            onProgress = onProgress
+        ).subtitles
+    }
 
-        // 1. Group word-level subtitles into natural spoken phrases/clauses
-        val phrases = groupIntoPhrases(subtitles)
-        val result = mutableListOf<Subtitle>()
-        val batchSize = 15 // 15 full sentences per request for fast, reliable batching
-        val phraseChunks = phrases.chunked(batchSize)
+    suspend fun translateWithWords(
+        items: List<Subtitle>,
+        targetLang: String,
+        sourceLang: String = "auto",
+        maxWordsPerSubtitle: Int = 3,
+        isVertical: Boolean = true,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): TranslationOutput = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext TranslationOutput(emptyList(), emptyList())
 
-        var processedOriginalCount = 0
+        val sentences = groupIntoSentences(items)
+        val allTranslatedWords = ArrayList<Subtitle>(items.size)
+        val batchSize = 15
+        val chunks = sentences.chunked(batchSize)
+        val normalizedSource = normalizeGoogleLang(sourceLang)
 
-        for ((chunkIdx, chunk) in phraseChunks.withIndex()) {
-            val sentences = chunk.map { it.sentenceText }
-            val translatedSentences = translateBatchPost(sentences, targetLang)
+        var processedCount = 0
+
+        for ((chunkIdx, chunk) in chunks.withIndex()) {
+            val texts = chunk.map { it.sentenceText }
+            val translatedTexts = translateBatchPost(texts, targetLang, normalizedSource)
 
             for (i in chunk.indices) {
-                val phrase = chunk[i]
-                val translatedSentence = translatedSentences.getOrNull(i)?.ifEmpty { null } ?: phrase.sentenceText
-                result.add(
-                    Subtitle(
-                        text = translatedSentence,
-                        startMs = phrase.startMs,
-                        endMs = phrase.endMs
-                    )
+                val block = chunk[i]
+                val translated = translatedTexts.getOrNull(i)?.ifEmpty { null } ?: block.sentenceText
+                val distributed = SubtitleChunker.distributeTranslatedTokens(
+                    translatedSentence = translated,
+                    startMs = block.startMs,
+                    endMs = block.endMs,
+                    targetLang = targetLang
                 )
+                if (distributed.isNotEmpty()) {
+                    allTranslatedWords.addAll(distributed)
+                } else {
+                    allTranslatedWords.add(Subtitle(translated, block.startMs, block.endMs))
+                }
 
-                processedOriginalCount += phrase.originalSubs.size
-                onProgress(processedOriginalCount.coerceAtMost(subtitles.size), subtitles.size)
+                processedCount += block.itemCount
+                onProgress(processedCount.coerceAtMost(items.size), items.size)
             }
 
-            // Small polite delay between batches to avoid rate limiting
-            if (chunkIdx < phraseChunks.size - 1) {
+            if (chunkIdx < chunks.size - 1) {
                 delay(120)
             }
         }
 
-        onProgress(subtitles.size, subtitles.size)
-        result
+        val rechunked = SubtitleChunker.groupWords(
+            words = allTranslatedWords,
+            maxWords = maxWordsPerSubtitle,
+            isVertical = isVertical
+        )
+
+        onProgress(items.size, items.size)
+        TranslationOutput(subtitles = rechunked, words = allTranslatedWords)
     }
 
     /**
-     * Groups word-level subtitles into natural sentence clauses based on pauses and punctuation.
+     * Groups either word-level or phrase-level subtitles into natural sentence clauses
+     * using real word counts (not item counts) so already-grouped phrases don't bloat.
      */
-    private fun groupIntoPhrases(subtitles: List<Subtitle>): List<PhraseBlock> {
-        if (subtitles.isEmpty()) return emptyList()
-        val blocks = mutableListOf<PhraseBlock>()
-        val currentGroup = mutableListOf<Subtitle>()
+    private fun groupIntoSentences(items: List<Subtitle>): List<SentenceBlock> {
+        if (items.isEmpty()) return emptyList()
+        val blocks = ArrayList<SentenceBlock>()
+        val currentGroup = ArrayList<Subtitle>()
+        var currentWordCount = 0
+        var currentCharCount = 0
 
-        for (sub in subtitles) {
-            val txt = sub.text.trim()
+        fun flush() {
+            if (currentGroup.isEmpty()) return
+            val joined = SubtitleChunker.joinTokensSmart(currentGroup)
+            if (joined.isNotEmpty()) {
+                val start = maxOf(0L, currentGroup.first().startMs)
+                val end = maxOf(start + 200L, currentGroup.last().endMs)
+                blocks.add(
+                    SentenceBlock(
+                        itemCount = currentGroup.size,
+                        sentenceText = joined,
+                        startMs = start,
+                        endMs = end
+                    )
+                )
+            }
+            currentGroup.clear()
+            currentWordCount = 0
+            currentCharCount = 0
+        }
+
+        for (item in items) {
+            val txt = item.text.trim()
             if (txt.isEmpty()) continue
 
+            val itemWords = countWords(txt)
             if (currentGroup.isEmpty()) {
-                currentGroup.add(sub)
+                currentGroup.add(item)
+                currentWordCount = itemWords
+                currentCharCount = txt.length
             } else {
                 val prev = currentGroup.last()
-                val gap = sub.startMs - prev.endMs
-                val isPunctuation = prev.text.endsWith(".") || prev.text.endsWith("?") ||
-                                    prev.text.endsWith("!") || prev.text.endsWith(";")
-                val groupDuration = sub.endMs - currentGroup.first().startMs
+                val gap = item.startMs - prev.endMs
+                val prevTxt = prev.text.trim()
+                val isTerminal = prevTxt.endsWith(".") || prevTxt.endsWith("?") ||
+                    prevTxt.endsWith("!") || prevTxt.endsWith(";") ||
+                    prevTxt.endsWith("。") || prevTxt.endsWith("？") || prevTxt.endsWith("！")
+                val groupDuration = item.endMs - currentGroup.first().startMs
 
-                // Break into a new phrase if:
-                // - Natural silence gap (> 650 ms)
-                // - Sentence ending punctuation
-                // - Group has >= 8 words or total duration > 5.5 seconds
-                if (gap > 650 || isPunctuation || currentGroup.size >= 8 || groupDuration > 5500) {
-                    blocks.add(
-                        PhraseBlock(
-                            originalSubs = currentGroup.toList(),
-                            sentenceText = currentGroup.joinToString(" ") { it.text.trim() },
-                            startMs = currentGroup.first().startMs,
-                            endMs = maxOf(currentGroup.first().startMs + 200L, currentGroup.last().endMs)
-                        )
-                    )
-                    currentGroup.clear()
+                if (gap > 550L ||
+                    isTerminal ||
+                    currentWordCount + itemWords > 14 ||
+                    currentCharCount + txt.length > 95 ||
+                    groupDuration > 6000L
+                ) {
+                    flush()
                 }
-                currentGroup.add(sub)
+                currentGroup.add(item)
+                currentWordCount += itemWords
+                currentCharCount += txt.length + 1
             }
         }
-
-        if (currentGroup.isNotEmpty()) {
-            blocks.add(
-                PhraseBlock(
-                    originalSubs = currentGroup.toList(),
-                    sentenceText = currentGroup.joinToString(" ") { it.text.trim() },
-                    startMs = currentGroup.first().startMs,
-                    endMs = maxOf(currentGroup.first().startMs + 200L, currentGroup.last().endMs)
-                )
-            )
-        }
-
+        flush()
         return blocks
     }
 
-    /**
-     * Sends batch of sentences via HTTP POST FormBody (with multiple 'q' fields).
-     */
-    private fun translateBatchPost(sentences: List<String>, targetLang: String): List<String> {
+    private fun countWords(txt: String): Int {
+        if (!txt.contains(' ')) return 1
+        var count = 1
+        var inSpace = false
+        for (ch in txt) {
+            if (ch.isWhitespace()) {
+                inSpace = true
+            } else if (inSpace) {
+                count++
+                inSpace = false
+            }
+        }
+        return count
+    }
+
+    private fun normalizeGoogleLang(lang: String): String {
+        val clean = lang.trim()
+        if (clean.isEmpty() || clean == "auto") return "auto"
+        return when (clean) {
+            "zh" -> "zh-CN"
+            else -> clean
+        }
+    }
+
+    private fun translateBatchPost(
+        sentences: List<String>,
+        targetLang: String,
+        sourceLang: String
+    ): List<String> {
         if (sentences.isEmpty()) return emptyList()
 
         val formBuilder = FormBody.Builder()
@@ -144,7 +217,7 @@ class TranslationService {
 
         val url = "https://clients5.google.com/translate_a/t".toHttpUrl().newBuilder()
             .addQueryParameter("client", "dict-chrome-ex")
-            .addQueryParameter("sl", "auto")
+            .addQueryParameter("sl", sourceLang)
             .addQueryParameter("tl", targetLang)
             .build()
 
@@ -161,9 +234,6 @@ class TranslationService {
         }
     }
 
-    /**
-     * Parses the JSON array response where each index corresponds directly to an input sentence.
-     */
     private fun parseGoogleTranslateBatchResponse(jsonStr: String, fallbacks: List<String>): List<String> {
         val out = mutableListOf<String>()
         try {
@@ -180,68 +250,6 @@ class TranslationService {
             out.add(fallbacks[out.size])
         }
         return out
-    }
-
-    /**
-     * Distributes the translated sentence into individual words/segments mapped smoothly
-     * across the phrase's exact start and end timestamps (CapCut style).
-     */
-    private fun distributeWordsTiming(phrase: PhraseBlock, translatedSentence: String, targetLang: String): List<Subtitle> {
-        val raw = translatedSentence.trim()
-        if (raw.isEmpty()) return phrase.originalSubs
-
-        val words = if ((targetLang == "ja" || targetLang == "zh-CN") && !raw.contains(" ")) {
-            // CJK segmentation by punctuation or chunks of 2-4 characters
-            splitCjkSentence(raw)
-        } else {
-            raw.split("\\s+".toRegex()).filter { it.isNotEmpty() }
-        }
-
-        if (words.isEmpty()) return phrase.originalSubs
-
-        val startMs = phrase.startMs
-        val endMs = phrase.endMs
-        val totalDuration = maxOf(words.size * 150L, endMs - startMs)
-
-        // Character weighting: longer words receive proportionally more screen time
-        val charWeights = words.map { maxOf(2, it.length) }
-        val totalWeight = charWeights.sum()
-
-        val result = mutableListOf<Subtitle>()
-        var currentStart = startMs
-
-        for (i in words.indices) {
-            val word = words[i]
-            val weight = charWeights[i]
-            val wordDuration = if (i == words.lastIndex) {
-                maxOf(150L, (startMs + totalDuration) - currentStart)
-            } else {
-                ((weight.toDouble() / totalWeight.toDouble()) * totalDuration).toLong().coerceAtLeast(150L)
-            }
-
-            val wordEnd = currentStart + wordDuration
-            result.add(Subtitle(text = word, startMs = currentStart, endMs = wordEnd))
-            currentStart = wordEnd
-        }
-
-        return result
-    }
-
-    /**
-     * Chunks Japanese / Chinese phrases without spaces into readable segments.
-     */
-    private fun splitCjkSentence(text: String): List<String> {
-        val parts = mutableListOf<String>()
-        val buffer = StringBuilder()
-        for (ch in text) {
-            buffer.append(ch)
-            if (ch == '。' || ch == '、' || ch == '！' || ch == '？' || buffer.length >= 4) {
-                parts.add(buffer.toString())
-                buffer.clear()
-            }
-        }
-        if (buffer.isNotEmpty()) parts.add(buffer.toString())
-        return parts.ifEmpty { listOf(text) }
     }
 
     companion object {

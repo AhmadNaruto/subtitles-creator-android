@@ -12,13 +12,20 @@ endif()
 
 # GGML's CMake auto-probe runs try_compile with host flags on NDK cross-builds and
 # errors out ("Failed to get ARM features") leaving us with a scalar fallback —
-# which is ~10x slower. Skip the probe and force the ARM extensions we know the
-# S23 Ultra (Snapdragon 8 Gen 2, Cortex-X3) supports.
+# which is ~10x slower. Skip the probe and target ARMv8.2-A+dotprod+fp16 via
+# GGML_CPU_ARM_ARCH (safe for Helio G96 Cortex-A76/A55 as well as newer SoCs)
+# without leaking -march globally into KleidiAI's per-file SME/I8MM kernels.
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-add_compile_options(-march=armv8.2-a+dotprod+fp16)
+set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 add_compile_definitions(GGML_USE_CPU)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kleidiai/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_KLEIDIAI "${CMAKE_CURRENT_SOURCE_DIR}/kleidiai" CACHE PATH "" FORCE)
+    endif()
+endif()
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -41,6 +48,7 @@ target_link_libraries(whisper_jni
 
 target_compile_options(whisper_jni PRIVATE
     -O3
+    -march=armv8.2-a+dotprod+fp16
     -fvisibility=hidden
     -ffunction-sections
     -fdata-sections

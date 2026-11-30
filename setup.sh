@@ -34,6 +34,17 @@ else
     echo "    (already present — skipping)"
 fi
 
+KLEIDIAI_DIR="$CPP_DIR/kleidiai"
+KLEIDIAI_TAG="v1.24.0"
+echo "==> Downloading Arm KleidiAI ($KLEIDIAI_TAG) into $KLEIDIAI_DIR"
+if [ ! -f "$KLEIDIAI_DIR/CMakeLists.txt" ]; then
+    mkdir -p "$KLEIDIAI_DIR"
+    curl -fSL "https://github.com/ARM-software/kleidiai/releases/download/${KLEIDIAI_TAG}/kleidiai-${KLEIDIAI_TAG}-src.tar.gz" \
+        | tar -xz --strip-components=1 -C "$KLEIDIAI_DIR"
+else
+    echo "    (already present — skipping)"
+fi
+
 
 echo ""
 echo "Done. Next steps:"

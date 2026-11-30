@@ -1,5 +1,6 @@
 package com.subtitlecreator.service
 
+import android.content.Context
 import android.net.Uri
 import com.subtitlecreator.model.Subtitle
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +21,8 @@ object PipelineStore {
         val modelReady: Boolean = false,
         val selectedModelId: String = "base-q5_1",
         val sourceLanguage: String = "auto",
+        val detectedLanguage: String = "auto",
+        val maxWordsPerSubtitle: Int = 3,
         val downloadedModelIds: Set<String> = emptySet(),
         val modelDownloadMb: Int = 0,
         val modelTotalMb: Int = 0,
@@ -30,7 +33,9 @@ object PipelineStore {
         val transcribeStage: String = "",
         val transcribeDetail: String = "",
         val transcribing: Boolean = false,
+        val rawWords: List<Subtitle> = emptyList(),
         val subtitles: List<Subtitle> = emptyList(),
+        val hasManualSubtitleEdits: Boolean = false,
         val isTranslating: Boolean = false,
         val translationProgress: Int = 0,
         val translationTotal: Int = 0,
@@ -54,6 +59,30 @@ object PipelineStore {
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
+
+    @Volatile
+    private var initializedFromPrefs = false
+
+    fun ensureInitialized(context: Context) {
+        if (initializedFromPrefs) return
+        synchronized(this) {
+            if (initializedFromPrefs) return
+            val snap = UserPreferences(context.applicationContext).readBlocking()
+            _state.update {
+                it.copy(
+                    selectedModelId = snap.selectedModelId,
+                    sourceLanguage = snap.sourceLanguage,
+                    maxWordsPerSubtitle = snap.maxWordsPerSubtitle,
+                    subtitleFontSize = snap.subtitleFontSize,
+                    subtitlePositionFraction = snap.subtitlePositionFraction,
+                    subtitleColorHex = snap.subtitleColorHex,
+                    isUppercase = snap.isUppercase,
+                    batchTargetLanguage = snap.batchTargetLanguage
+                )
+            }
+            initializedFromPrefs = true
+        }
+    }
 
     fun update(transform: (UiState) -> UiState) = _state.update(transform)
     fun current(): UiState = _state.value

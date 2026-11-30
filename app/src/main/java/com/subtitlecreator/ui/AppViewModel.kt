@@ -10,9 +10,14 @@ import com.subtitlecreator.model.Subtitle
 import com.subtitlecreator.service.ModelDownloadService
 import com.subtitlecreator.service.PipelineService
 import com.subtitlecreator.service.PipelineStore
+import com.subtitlecreator.service.SubtitleChunker
+import com.subtitlecreator.service.TranslationService
+import com.subtitlecreator.service.UserPreferences
 import com.subtitlecreator.util.FileUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Thin UI-layer wrapper over [PipelineStore]. Long-running operations are
@@ -24,11 +29,13 @@ typealias UiState = PipelineStore.UiState
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     val modelDl = ModelDownloadService(app)
-    val translator = com.subtitlecreator.service.TranslationService()
+    val translator = TranslationService()
+    private val prefs = UserPreferences(app)
 
     val state: StateFlow<PipelineStore.UiState> = PipelineStore.state
 
     init {
+        PipelineStore.ensureInitialized(app)
         refreshModelStatus()
     }
 
@@ -54,6 +61,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 downloadedModelIds = modelDl.getDownloadedModelIds()
             )
         }
+        viewModelScope.launch { prefs.setModelId(modelId) }
     }
 
     fun addCustomModel(url: String, name: String? = null) {
@@ -62,6 +70,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeCustomModel(id: String) {
+        val spec = modelDl.getModelById(id)
+        com.subtitlecreator.service.WhisperService.getInstance(getApplication()).releaseIfModel(modelDl.modelFile(spec))
         modelDl.removeCustomModel(id)
         if (state.value.selectedModelId == id) {
             selectModel(ModelDownloadService.BASE_Q5.id)
@@ -72,6 +82,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteDownloadedModel(modelId: String) {
         val spec = modelDl.getModelById(modelId)
+        com.subtitlecreator.service.WhisperService.getInstance(getApplication()).releaseIfModel(modelDl.modelFile(spec))
         modelDl.deleteModelFile(spec)
         if (spec.isCustom && state.value.selectedModelId == modelId) {
             selectModel(ModelDownloadService.BASE_Q5.id)
@@ -104,14 +115,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onVideoPicked(uri: Uri) {
         viewModelScope.launch {
-            val file = FileUtils.copyUriToAppStorage(getApplication(), uri, "pick_${System.currentTimeMillis()}.mp4")
-            val dims = FileUtils.videoDimensions(file)
+            val (file, dims) = withContext(Dispatchers.IO) {
+                val copied = FileUtils.copyUriToAppStorage(getApplication(), uri, "pick_${System.currentTimeMillis()}.mp4")
+                val d = FileUtils.videoDimensions(copied)
+                copied to d
+            }
             PipelineStore.update {
                 it.copy(
                     videoFile = file,
                     videoWidthPx = dims.widthPx,
                     videoHeightPx = dims.heightPx,
+                    rawWords = emptyList(),
                     subtitles = emptyList(),
+                    detectedLanguage = "auto",
+                    hasManualSubtitleEdits = false,
                     exportedFile = null,
                     savedUri = null,
                     error = null
@@ -122,6 +139,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setSourceLanguage(lang: String) {
         PipelineStore.update { it.copy(sourceLanguage = lang) }
+        viewModelScope.launch { prefs.setSourceLanguage(lang) }
+    }
+
+    fun setMaxWordsPerSubtitle(maxWords: Int, applyToCurrent: Boolean = true) {
+        val clamped = maxWords.coerceIn(1, 10)
+        PipelineStore.update { cur ->
+            val canRechunk = applyToCurrent && cur.rawWords.isNotEmpty()
+            val isVert = cur.videoHeightPx >= cur.videoWidthPx && cur.videoHeightPx > 0
+            val nextSubs = if (canRechunk) {
+                SubtitleChunker.groupWords(
+                    words = cur.rawWords,
+                    maxWords = clamped,
+                    isVertical = isVert
+                )
+            } else {
+                cur.subtitles
+            }
+            cur.copy(
+                maxWordsPerSubtitle = clamped,
+                subtitles = nextSubs,
+                hasManualSubtitleEdits = if (canRechunk) false else cur.hasManualSubtitleEdits
+            )
+        }
+        viewModelScope.launch { prefs.setMaxWordsPerSubtitle(clamped) }
     }
 
     fun startTranscription() {
@@ -142,7 +183,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 startMs = startMs ?: cur.startMs,
                 endMs = endMs ?: cur.endMs
             )
-            s.copy(subtitles = list)
+            s.copy(subtitles = list, hasManualSubtitleEdits = true)
         }
     }
 
@@ -156,7 +197,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 removed = list.removeAt(index)
                 lastDeletedSubtitle = index to removed!!
             }
-            s.copy(subtitles = list)
+            s.copy(subtitles = list, hasManualSubtitleEdits = true)
         }
         return removed
     }
@@ -168,7 +209,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val insertIndex = last.first.coerceIn(0, list.size)
             list.add(insertIndex, last.second)
             lastDeletedSubtitle = null
-            s.copy(subtitles = list)
+            s.copy(subtitles = list, hasManualSubtitleEdits = true)
         }
     }
 
@@ -182,7 +223,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val mergedSub = cur.copy(text = mergedText, endMs = next.endMs)
                 list[index] = mergedSub
                 list.removeAt(index + 1)
-                s.copy(subtitles = list)
+                s.copy(subtitles = list, hasManualSubtitleEdits = true)
             } else s
         }
     }
@@ -193,31 +234,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val prev = list.getOrNull(afterIndex)
             val start = prev?.endMs ?: 0L
             list.add(afterIndex + 1, Subtitle("new", start, start + 800))
-            s.copy(subtitles = list)
+            s.copy(subtitles = list, hasManualSubtitleEdits = true)
         }
     }
 
     fun translateSubtitles(targetLang: String, onDone: () -> Unit = {}, onError: (String) -> Unit = {}) {
-        val currentSubs = state.value.subtitles
-        if (currentSubs.isEmpty()) return
+        val curState = state.value
+        val sourceItems = if (!curState.hasManualSubtitleEdits && curState.rawWords.isNotEmpty()) {
+            curState.rawWords
+        } else {
+            curState.subtitles
+        }
+        if (sourceItems.isEmpty()) return
+
+        val sourceLangHint = curState.detectedLanguage.takeIf { it.isNotBlank() && it != "auto" }
+            ?: curState.sourceLanguage
+        val isVert = curState.videoHeightPx >= curState.videoWidthPx && curState.videoHeightPx > 0
 
         viewModelScope.launch {
             PipelineStore.update {
                 it.copy(
                     isTranslating = true,
                     translationProgress = 0,
-                    translationTotal = currentSubs.size
+                    translationTotal = sourceItems.size
                 )
             }
             try {
-                val translated = translator.translateSubtitles(currentSubs, targetLang) { current, total ->
+                val out = translator.translateWithWords(
+                    items = sourceItems,
+                    targetLang = targetLang,
+                    sourceLang = sourceLangHint,
+                    maxWordsPerSubtitle = curState.maxWordsPerSubtitle,
+                    isVertical = isVert
+                ) { current, total ->
                     PipelineStore.update {
                         it.copy(translationProgress = current, translationTotal = total)
                     }
                 }
                 PipelineStore.update {
                     it.copy(
-                        subtitles = translated,
+                        rawWords = out.words,
+                        subtitles = out.subtitles,
+                        hasManualSubtitleEdits = false,
                         isTranslating = false
                     )
                 }
@@ -247,11 +305,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         PipelineStore.update { s ->
             val list = s.subtitles.toMutableList()
             val cur = list.getOrNull(index) ?: return@update s
-            val dur = cur.durationMs.coerceAtLeast(150L)
+            val dur = cur.durationMs.coerceAtLeast(120L)
             val newStart = maxOf(0L, cur.startMs + deltaMs)
             val newEnd = newStart + dur
             list[index] = cur.copy(startMs = newStart, endMs = newEnd)
-            s.copy(subtitles = list)
+            s.copy(subtitles = list, hasManualSubtitleEdits = true)
         }
     }
 
@@ -259,41 +317,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         PipelineStore.update { s ->
             val list = s.subtitles.toMutableList()
             val cur = list.getOrNull(index) ?: return@update s
-            val dur = cur.durationMs.coerceAtLeast(150L)
+            val dur = cur.durationMs.coerceAtLeast(120L)
             val newStart = maxOf(0L, playbackMs)
             list[index] = cur.copy(startMs = newStart, endMs = newStart + dur)
-            s.copy(subtitles = list)
+            s.copy(subtitles = list, hasManualSubtitleEdits = true)
         }
     }
 
     fun setFontSize(size: Int) {
-        PipelineStore.update { it.copy(subtitleFontSize = size.coerceIn(16, 80)) }
+        val clamped = size.coerceIn(16, 80)
+        PipelineStore.update { it.copy(subtitleFontSize = clamped) }
+        viewModelScope.launch { prefs.setFontSize(clamped) }
     }
 
     fun setSubtitlePosition(fraction: Float) {
-        PipelineStore.update { it.copy(subtitlePositionFraction = fraction.coerceIn(0f, 0.95f)) }
+        val clamped = fraction.coerceIn(0f, 0.95f)
+        PipelineStore.update { it.copy(subtitlePositionFraction = clamped) }
+        viewModelScope.launch { prefs.setPositionFraction(clamped) }
     }
 
     fun setSubtitleColor(hex: String) {
         PipelineStore.update { it.copy(subtitleColorHex = hex) }
+        viewModelScope.launch { prefs.setColorHex(hex) }
     }
 
     fun setUppercase(enabled: Boolean) {
         PipelineStore.update { it.copy(isUppercase = enabled) }
+        viewModelScope.launch { prefs.setUppercase(enabled) }
     }
 
     fun onMultipleVideosPicked(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
             val app = getApplication<Application>()
-            val items = uris.mapIndexed { idx, uri ->
-                val displayName = FileUtils.getFileName(app, uri)
-                val safeName = "batch_${System.currentTimeMillis()}_$idx.mp4"
-                val file = FileUtils.copyUriToAppStorage(app, uri, safeName, cleanOld = false)
-                com.subtitlecreator.model.BatchItem(
-                    file = file,
-                    displayName = displayName
-                )
+            val items = withContext(Dispatchers.IO) {
+                uris.mapIndexed { idx, uri ->
+                    val displayName = FileUtils.getFileName(app, uri)
+                    val safeName = "batch_${System.currentTimeMillis()}_$idx.mp4"
+                    val file = FileUtils.copyUriToAppStorage(app, uri, safeName, cleanOld = false)
+                    com.subtitlecreator.model.BatchItem(
+                        file = file,
+                        displayName = displayName
+                    )
+                }
             }
             PipelineStore.update { it.copy(batchItems = it.batchItems + items) }
         }
@@ -313,6 +379,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setBatchTargetLanguage(lang: String) {
         PipelineStore.update { it.copy(batchTargetLanguage = lang) }
+        viewModelScope.launch { prefs.setBatchTargetLanguage(lang) }
     }
 
     fun startBatchProcess() {

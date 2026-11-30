@@ -28,6 +28,7 @@ object WhisperLib {
         progressCb: ProgressCallback?
     ): Array<String>?
     private external fun nativeCancel()
+    private external fun nativeGetDetectedLanguage(ctxPtr: Long): String?
     private external fun nativeSystemInfo(): String
 
     fun init(modelPath: String): Long {
@@ -81,6 +82,9 @@ object WhisperLib {
         isCancelled = true
         nativeCancel()
     }
+
+    fun detectedLanguage(ctxPtr: Long): String? =
+        if (ctxPtr != 0L) nativeGetDetectedLanguage(ctxPtr) else null
 
     fun systemInfo(): String = nativeSystemInfo()
 }

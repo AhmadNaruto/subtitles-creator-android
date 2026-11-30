@@ -260,33 +260,57 @@ class ModelDownloadService(private val context: Context) {
 
         val TINY_Q5 = ModelSpec(
             id = "tiny-q5_1",
-            displayName = "Whisper tiny (Q5_1, ~31 MB)",
+            displayName = "Whisper tiny (Q5_1, ~32 MB)",
             url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
-            sizeMb = 31,
+            sizeMb = 32,
             fileName = "ggml-tiny-q5_1.bin"
+        )
+
+        val TINY_Q8 = ModelSpec(
+            id = "tiny-q8_0",
+            displayName = "Whisper tiny (Q8_0 KleidiAI, ~43 MB)",
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q8_0.bin",
+            sizeMb = 43,
+            fileName = "ggml-tiny-q8_0.bin"
         )
 
         val BASE_Q5 = ModelSpec(
             id = "base-q5_1",
-            displayName = "Whisper base (Q5_1, ~57 MB)",
+            displayName = "Whisper base (Q5_1, ~59 MB)",
             url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-            sizeMb = 57,
+            sizeMb = 59,
             fileName = "ggml-base-q5_1.bin"
+        )
+
+        val BASE_Q8 = ModelSpec(
+            id = "base-q8_0",
+            displayName = "Whisper base (Q8_0 KleidiAI, ~81 MB)",
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q8_0.bin",
+            sizeMb = 81,
+            fileName = "ggml-base-q8_0.bin"
         )
 
         val SMALL_Q5 = ModelSpec(
             id = "small-q5_1",
-            displayName = "Whisper small (Q5_1, ~182 MB)",
+            displayName = "Whisper small (Q5_1, ~190 MB)",
             url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-            sizeMb = 182,
+            sizeMb = 190,
             fileName = "ggml-small-q5_1.bin"
+        )
+
+        val SMALL_Q8 = ModelSpec(
+            id = "small-q8_0",
+            displayName = "Whisper small (Q8_0 KleidiAI, ~264 MB)",
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin",
+            sizeMb = 264,
+            fileName = "ggml-small-q8_0.bin"
         )
 
         val MEDIUM_Q5 = ModelSpec(
             id = "medium-q5",
-            displayName = "Whisper medium (Q5_0, ~515 MB)",
+            displayName = "Whisper medium (Q5_0, ~539 MB)",
             url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
-            sizeMb = 515,
+            sizeMb = 539,
             fileName = "ggml-medium-q5_0.bin"
         )
 
@@ -298,12 +322,24 @@ class ModelDownloadService(private val context: Context) {
             fileName = "ggml-large-v3-turbo-q5_0.bin"
         )
 
+        val LARGE_V3_TURBO_Q8 = ModelSpec(
+            id = "large-v3-turbo-q8_0",
+            displayName = "Whisper large-v3-turbo (Q8_0 KleidiAI, ~874 MB)",
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
+            sizeMb = 874,
+            fileName = "ggml-large-v3-turbo-q8_0.bin"
+        )
+
         val ALL_MODELS = listOf(
             TINY_Q5,
+            TINY_Q8,
             BASE_Q5,
+            BASE_Q8,
             SMALL_Q5,
+            SMALL_Q8,
             MEDIUM_Q5,
-            LARGE_V3_TURBO_Q5
+            LARGE_V3_TURBO_Q5,
+            LARGE_V3_TURBO_Q8
         )
     }
 }

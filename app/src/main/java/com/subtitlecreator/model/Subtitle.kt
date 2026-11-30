@@ -4,7 +4,6 @@ import kotlinx.serialization.Serializable
 
 /**
  * One on-screen word/phrase with its start & end time in ms.
- * Whisper produces one of these per word when split_on_word=true and max_len=1.
  */
 @Serializable
 data class Subtitle(
@@ -18,10 +17,11 @@ data class Subtitle(
 @Serializable
 data class TranscriptionResult(
     val language: String,
-    val subtitles: List<Subtitle>
+    val subtitles: List<Subtitle>,
+    val rawWords: List<Subtitle> = emptyList()
 )
 
 object SubtitleDefaults {
     /** Whisper can emit very short segments — clamp below this and they flash unreadably. */
-    const val MIN_DURATION_MS: Long = 150
+    const val MIN_DURATION_MS: Long = 120
 }

@@ -33,7 +33,7 @@ import java.io.File
 class PipelineService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-    private val whisper = WhisperService()
+    private val whisper by lazy { WhisperService.getInstance(applicationContext) }
     private val translator = TranslationService()
     private lateinit var ffmpeg: FFmpegService
     private lateinit var burner: SubtitleBurner
@@ -43,6 +43,7 @@ class PipelineService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PipelineStore.ensureInitialized(applicationContext)
         whisper.setContext(applicationContext)
         ffmpeg = FFmpegService(applicationContext)
         burner = SubtitleBurner(applicationContext)
@@ -76,7 +77,6 @@ class PipelineService : Service() {
     override fun onDestroy() {
         scope.cancel()
         releaseWakeLock()
-        whisper.release()
         super.onDestroy()
     }
 
@@ -155,24 +155,18 @@ class PipelineService : Service() {
                 }
                 updateNotification("Mentranskripsi dengan Whisper AI…", 0)
 
-                // Adaptive CPU threading based on device cores
-                // On ARM big.LITTLE mobile architectures, sticking strictly to the 4 Performance
-                // cores prevents thermal throttling and thread barrier waits on slow efficiency cores.
-                val cpuCores = Runtime.getRuntime().availableProcessors()
-                val optimalThreads = when {
-                    cpuCores >= 8 -> 4 // Target the 4 Big/Prime performance cores
-                    cpuCores in 6..7 -> 4
-                    cpuCores in 4..5 -> (cpuCores - 1).coerceAtLeast(2)
-                    else -> 2
-                }
-
-                val chosenLang = language ?: PipelineStore.current().sourceLanguage
+                val optimalThreads = detectOptimalThreads()
+                val curState = PipelineStore.current()
+                val chosenLang = language ?: curState.sourceLanguage
+                val orientation = FileUtils.getVideoOrientation(video)
 
                 val result = whisper.transcribe(
                     wav16kMono = wav,
                     language = chosenLang,
                     nThreads = optimalThreads,
                     useVad = true,
+                    maxWordsPerSubtitle = curState.maxWordsPerSubtitle,
+                    isVertical = orientation.isVertical,
                     onStatusUpdate = { status ->
                         PipelineStore.update { it.copy(transcribeDetail = status) }
                     },
@@ -188,7 +182,10 @@ class PipelineService : Service() {
                 PipelineStore.update {
                     it.copy(
                         transcribing = false,
+                        rawWords = result.rawWords,
                         subtitles = result.subtitles,
+                        detectedLanguage = result.language,
+                        hasManualSubtitleEdits = false,
                         transcribeProgress = 100,
                         transcribeStage = "Selesai",
                         transcribeDetail = "Transkripsi berhasil dibuat!"
@@ -323,16 +320,12 @@ class PipelineService : Service() {
                 updateNotification("Memuat model Whisper...", 0)
                 whisper.ensureLoaded(modelDl.modelFile(spec))
 
-                val cpuCores = Runtime.getRuntime().availableProcessors()
-                val optimalThreads = when {
-                    cpuCores >= 8 -> 4
-                    cpuCores in 6..7 -> 4
-                    cpuCores in 4..5 -> (cpuCores - 1).coerceAtLeast(2)
-                    else -> 2
-                }
+                val optimalThreads = detectOptimalThreads()
 
-                val chosenLang = language ?: PipelineStore.current().sourceLanguage
-                val targetLang = targetLanguage ?: PipelineStore.current().batchTargetLanguage
+                val curPrefs = PipelineStore.current()
+                val chosenLang = language ?: curPrefs.sourceLanguage
+                val targetLang = targetLanguage ?: curPrefs.batchTargetLanguage
+                val maxWords = curPrefs.maxWordsPerSubtitle
 
                 val totalCount = PipelineStore.current().batchItems.size
                 for (index in 0 until totalCount) {
@@ -351,6 +344,7 @@ class PipelineService : Service() {
                     updateNotification("Batch (${index + 1}/$totalCount): ${currentItem.displayName} - Audio", 0)
 
                     val video = currentItem.file
+                    val orientation = FileUtils.getVideoOrientation(video)
                     val wav = File(video.parentFile, "${video.nameWithoutExtension}_temp.wav")
                     var outMkv: File? = null
 
@@ -373,6 +367,8 @@ class PipelineService : Service() {
                             language = chosenLang,
                             nThreads = optimalThreads,
                             useVad = true,
+                            maxWordsPerSubtitle = maxWords,
+                            isVertical = orientation.isVertical,
                             onStatusUpdate = { status ->
                                 PipelineStore.update { st ->
                                     st.copy(
@@ -409,20 +405,24 @@ class PipelineService : Service() {
                                 )
                             }
                             updateNotification("Batch (${index + 1}/$totalCount): Menerjemahkan...", 50)
-                            finalSubs = translator.translateSubtitles(
-                                subtitles = finalSubs,
+                            val sourceItems = result.rawWords.ifEmpty { finalSubs }
+                            finalSubs = translator.translateWithWords(
+                                items = sourceItems,
                                 targetLang = targetLang,
+                                sourceLang = result.language,
+                                maxWordsPerSubtitle = maxWords,
+                                isVertical = orientation.isVertical,
                                 onProgress = { curr, tot ->
                                     val pct = if (tot > 0) (curr * 100 / tot) else 0
                                     PipelineStore.update { st ->
                                         st.copy(
                                             batchItems = st.batchItems.mapIndexed { idx, item ->
-                                                if (idx == index) item.copy(progress = pct, stageDetail = "Menerjemahkan $curr/$tot baris...") else item
+                                                if (idx == index) item.copy(progress = pct, stageDetail = "Menerjemahkan $curr/$tot unit...") else item
                                             }
                                         )
                                     }
                                 }
-                            )
+                            ).subtitles
                         }
 
                         // 4. Muxing soft subtitle ke MKV (Fast stream-copy)
@@ -508,6 +508,39 @@ class PipelineService : Service() {
             )
         }
         stopSelf()
+    }
+
+    /**
+     * Detects big/performance core count from sysfs (cpu_capacity / cpuinfo_max_freq)
+     * so 8-core SoCs pick the right thread count:
+     * - Flagships with 5-6 big cores (e.g. Snapdragon 8 Gen 2/3) -> 5-6 threads
+     * - Mid-range 2+6 (e.g. MediaTek Helio G96: 2x A76 + 6x A55) -> 4 threads
+     */
+    private fun detectOptimalThreads(): Int {
+        val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val capacities = (0 until totalCores).mapNotNull { cpu ->
+            runCatching {
+                File("/sys/devices/system/cpu/cpu$cpu/cpu_capacity").readText().trim().toIntOrNull()
+            }.getOrNull()
+        }
+        if (capacities.size == totalCores && capacities.isNotEmpty()) {
+            val maxCap = capacities.max()
+            val minCap = capacities.min()
+            if (maxCap > minCap * 1.35) {
+                val bigCores = capacities.count { it >= maxCap * 0.70 }
+                return when {
+                    bigCores >= 4 -> bigCores.coerceIn(4, 6)
+                    totalCores >= 8 -> 4 // e.g. 2x A76 + 6x A55 (Helio G96): 4 threads balances throughput & barrier cost
+                    else -> maxOf(2, bigCores)
+                }
+            }
+        }
+        return when {
+            totalCores >= 8 -> 4
+            totalCores in 6..7 -> 4
+            totalCores in 4..5 -> (totalCores - 1).coerceAtLeast(2)
+            else -> 2
+        }
     }
 
     private fun stopAndReturn(): Int {

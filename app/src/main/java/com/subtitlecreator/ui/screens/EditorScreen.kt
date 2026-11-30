@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -66,6 +67,7 @@ fun EditorScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var showTranslateDialog by remember { mutableStateOf(false) }
+    var pendingWordCountConfirm by remember { mutableStateOf<Int?>(null) }
 
     val player = remember(state.videoFile) {
         ExoPlayer.Builder(context).build().apply {
@@ -85,13 +87,24 @@ fun EditorScreen(
     LaunchedEffect(player) {
         while (true) {
             positionMs = player.currentPosition
-            isPlaying = player.isPlaying
-            delay(30)
+            val playingNow = player.isPlaying
+            isPlaying = playingNow
+            delay(if (playingNow) 30L else 120L)
         }
     }
 
     val currentSpokenIndex = remember(state.subtitles, positionMs) {
-        state.subtitles.indexOfFirst { positionMs in it.startMs..it.endMs }
+        val subs = state.subtitles
+        if (subs.isEmpty()) -1
+        else subs.indices.firstOrNull { idx ->
+            val s = subs[idx]
+            if (positionMs < s.startMs) false
+            else {
+                val next = subs.getOrNull(idx + 1)
+                if (next != null && next.startMs <= s.endMs) positionMs < next.startMs
+                else positionMs <= s.endMs
+            }
+        } ?: -1
     }
 
     LaunchedEffect(currentSpokenIndex) {
@@ -166,10 +179,14 @@ fun EditorScreen(
                     Pair(containerWidth, containerWidth / videoAspect)
                 }
 
-                val fontSizeSp = (state.subtitleFontSize * 0.42f).coerceIn(10f, 32f).sp
-                val shadowRadiusPx = with(density) { (fontSizeSp * 0.10f).toPx() }
-                val shadowDxPx = with(density) { (fontSizeSp * 0.035f).toPx() }
-                val shadowDyPx = with(density) { (fontSizeSp * 0.065f).toPx() }
+                val videoDisplayWidthPx = with(density) { videoDisplayWidth.toPx() }.coerceAtLeast(1f)
+                val baseVideoWidth = state.videoWidthPx.takeIf { it > 0 }?.toFloat() ?: 1080f
+                val burnFontPx = (state.subtitleFontSize * (baseVideoWidth / 1080f) * 1.5f).coerceIn(24f, 150f)
+                val previewFontPx = burnFontPx * (videoDisplayWidthPx / baseVideoWidth)
+                val fontSizeSp = with(density) { previewFontPx.toSp() }
+                val shadowRadiusPx = previewFontPx * 0.10f
+                val shadowDxPx = previewFontPx * 0.035f
+                val shadowDyPx = previewFontPx * 0.065f
                 val shadowBlurPx = shadowRadiusPx.coerceAtLeast(1f)
 
                 Box(
@@ -194,6 +211,7 @@ fun EditorScreen(
                         fontFamily = montserratFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = fontSizeSp,
+                        lineHeight = fontSizeSp * 1.15f,
                         textAlign = TextAlign.Center,
                         style = TextStyle(
                             shadow = Shadow(
@@ -204,9 +222,9 @@ fun EditorScreen(
                             platformStyle = PlatformTextStyle(includeFontPadding = false)
                         ),
                         modifier = Modifier
+                            .widthIn(max = videoDisplayWidth * 0.88f)
                             .align(Alignment.TopCenter)
                             .offset(y = yOffset)
-                            .padding(horizontal = 8.dp)
                             .pointerInput(boxHeightPx) {
                                 detectVerticalDragGestures { change, dy ->
                                     change.consume()
@@ -360,6 +378,42 @@ fun EditorScreen(
                     Text("${state.subtitleFontSize}", style = MaterialTheme.typography.labelSmall)
                 }
             }
+
+            // Kontrol cepat jumlah kata per subtitle langsung di Editor
+            if (state.rawWords.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Kata:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    listOf(1, 2, 3, 4, 5, 7).forEach { count ->
+                        FilterChip(
+                            selected = state.maxWordsPerSubtitle == count,
+                            onClick = {
+                                if (state.hasManualSubtitleEdits) {
+                                    pendingWordCountConfirm = count
+                                } else {
+                                    vm.setMaxWordsPerSubtitle(count, applyToCurrent = true)
+                                }
+                            },
+                            enabled = !state.isTranslating,
+                            label = {
+                                Text(
+                                    text = if (count == 3) "3 (Drama)" else "$count",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        )
+                    }
+                }
+            }
         }
 
         // List editor kata per kata
@@ -474,7 +528,7 @@ fun EditorScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Menerjemahkan kata ${state.translationProgress} dari ${state.translationTotal}...",
+                        text = "Menerjemahkan subtitle ${state.translationProgress} dari ${state.translationTotal}...",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     LinearProgressIndicator(
@@ -488,6 +542,29 @@ fun EditorScreen(
                 }
             },
             confirmButton = {}
+        )
+    }
+
+    pendingWordCountConfirm?.let { targetCount ->
+        AlertDialog(
+            onDismissRequest = { pendingWordCountConfirm = null },
+            title = { Text("Ubah ke Maks. $targetCount Kata?") },
+            text = {
+                Text("Anda sudah mengedit teks/waktu secara manual. Mengubah jumlah kata akan menyusun ulang kartu subtitle dari word-level timestamp.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.setMaxWordsPerSubtitle(targetCount, applyToCurrent = true)
+                    pendingWordCountConfirm = null
+                }) {
+                    Text("Terapkan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWordCountConfirm = null }) {
+                    Text("Batal")
+                }
+            }
         )
     }
 }
